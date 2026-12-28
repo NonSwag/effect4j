@@ -2,6 +2,8 @@ package dev.nonswag.effect;
 
 import org.jspecify.annotations.Nullable;
 
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 
@@ -21,6 +23,8 @@ final class Awaiter implements Consumer<Exit<?>> {
      * thread does not enter another context.
      */
     private volatile @Nullable Context elsewhere;
+    private volatile boolean looking;
+    private @Nullable Set<EffectRuntime> places;
 
     /**
      * Hands a continuation to the waiting thread.
@@ -32,10 +36,7 @@ final class Awaiter implements Consumer<Exit<?>> {
      */
     boolean offer(final Context context, final Fiber.Suspension suspension, final boolean queued) {
         if (context == elsewhere) return false;
-        if (Thread.currentThread() == thread && !context.isCurrent()) {
-            elsewhere = context;
-            return false;
-        }
+        if (Thread.currentThread() == thread && !isIn(context)) return false;
         final var pending = new Pending(context, suspension, queued);
         synchronized (this) {
             if (!open) return false;
@@ -45,6 +46,40 @@ final class Awaiter implements Consumer<Exit<?>> {
         }
         wake();
         return true;
+    }
+
+    /**
+     * Returns whether the waiting thread is in a context. Must be called by that thread.
+     */
+    boolean isIn(final Context context) {
+        if (context == elsewhere) return false;
+        if (context.isCurrent()) return true;
+        elsewhere = context;
+        return false;
+    }
+
+    /**
+     * Makes the waiting thread look for steps that were queued for it before the effect it awaits needed them. It looks
+     * once, however many effects start to wait meanwhile.
+     */
+    void lookIn(final EffectRuntime runtime) {
+        synchronized (this) {
+            if (!open) return;
+            if (places == null) places = new HashSet<>(2);
+            places.add(runtime);
+            looking = true;
+        }
+        wake();
+    }
+
+    private void look() {
+        final Set<EffectRuntime> now;
+        synchronized (this) {
+            looking = false;
+            now = places != null ? places : Set.of();
+            places = null;
+        }
+        for (final var runtime : now) runtime.forEachFiber(fiber -> fiber.offerAgain(this));
     }
 
     /**
@@ -76,6 +111,7 @@ final class Awaiter implements Consumer<Exit<?>> {
                 final var remaining = deadline - System.nanoTime();
                 if (remaining <= 0) return null;
                 if (Thread.interrupted()) throw new InterruptedException();
+                if (looking) look();
                 final var next = poll();
                 if (next == null) LockSupport.parkNanos(this, remaining);
                 else if (next.context.isCurrent()) next.suspension.run();

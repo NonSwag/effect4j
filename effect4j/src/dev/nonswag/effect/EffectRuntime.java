@@ -115,7 +115,7 @@ public final class EffectRuntime implements AutoCloseable {
     private static void finish(final Fiber<?> fiber, final long deadline) throws InterruptedException {
         final var awaiter = new Awaiter();
         fiber.onDone(awaiter);
-        fiber.offerQueued();
+        fiber.offerQueued(fiber.runtime);
         try {
             awaiter.await(fiber, deadline);
         } finally {

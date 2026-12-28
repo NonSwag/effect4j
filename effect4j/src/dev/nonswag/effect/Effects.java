@@ -22,7 +22,7 @@ final class Effects {
      */
     static <T extends @Nullable Object> T await(final Fiber<T> fiber, final Awaiter awaiter, final long deadline, final Duration timeout, final boolean owned) {
         fiber.observe(awaiter);
-        if (!owned) fiber.offerQueued();
+        if (!owned) fiber.offerQueued(fiber.runtime);
         final Exit<T> exit;
         try {
             exit = awaiter.await(fiber, deadline);
@@ -81,7 +81,7 @@ final class Effects {
     static <T extends @Nullable Object> Effect<T> join(final Fiber<T> fiber) {
         return new Op.Async<>("another effect", (parent, resume) -> {
             fiber.observe(resume);
-            fiber.offerQueued();
+            fiber.offerQueued(fiber.runtime);
             return null;
         });
     }
@@ -92,7 +92,7 @@ final class Effects {
     static <T extends @Nullable Object> Effect<Exit<T>> exit(final Fiber<T> fiber) {
         return new Op.Async<>("another effect", (parent, resume) -> {
             fiber.observe(new Fiber.ExitFollower((Fiber.Suspension) resume));
-            fiber.offerQueued();
+            fiber.offerQueued(fiber.runtime);
             return null;
         });
     }

@@ -30,6 +30,14 @@ import java.util.function.Predicate;
 final class Fiber<T extends @Nullable Object> implements Runnable {
     private static final Object RUNNING = new Object();
     private static final Object DONE = new Object();
+    /**
+     * Threads or fibers wait for this fiber.
+     */
+    private static final byte FOLLOWED = 1;
+    /**
+     * This fiber holds something that others may wait for, see {@link Line}.
+     */
+    private static final byte HOLDS = 2;
     private static final Object RESTORE = new Object();
     private static final Object MASK = new Object();
     private static final String CLOSED = "The effect runtime is closed";
@@ -84,7 +92,10 @@ final class Fiber<T extends @Nullable Object> implements Runnable {
      * Nothing, one {@link Consumer}, or an {@link ArrayList} of them.
      */
     private @Nullable Object observers;
-    private volatile boolean followed;
+    /**
+     * {@link #FOLLOWED} and {@link #HOLDS}, together in one byte to keep fibers small.
+     */
+    private volatile byte links;
     private boolean registered;
     private boolean direct;
     private boolean observed;
@@ -256,7 +267,31 @@ final class Fiber<T extends @Nullable Object> implements Runnable {
             several.add(observer);
             observers = several;
         }
-        if ((observer instanceof Awaiter && observer != awaiter) || waiterOf(observer) != null) followed = true;
+        if ((observer instanceof Awaiter && observer != awaiter) || waiterOf(observer) != null) links |= FOLLOWED;
+        else if (observer instanceof Line) links |= HOLDS;
+    }
+
+    /**
+     * Connects the fiber to those that wait until it lets go of something.
+     */
+    void hold(final Line line) {
+        synchronized (this) {
+            if (exit == null) addObserver(line);
+        }
+    }
+
+    /**
+     * Undoes {@link #hold(Line)} once.
+     */
+    void release(final Line line) {
+        synchronized (this) {
+            removeObserver(line);
+        }
+    }
+
+    private void removeObserver(final Object observer) {
+        if (observers == observer) observers = null;
+        else if (observers instanceof final ArrayList<?> several) several.remove(observer);
     }
 
     /**
@@ -264,16 +299,18 @@ final class Fiber<T extends @Nullable Object> implements Runnable {
      */
     void forget(final Awaiter waiting) {
         synchronized (this) {
-            if (observers == waiting) observers = null;
-            else if (observers instanceof final ArrayList<?> several) several.remove(waiting);
+            removeObserver(waiting);
         }
     }
 
+    /**
+     * Returns the {@link Awaiter}, {@link Suspension} and {@link Line} objects among the observers.
+     */
     private synchronized List<Object> followers() {
         final var followers = new ArrayList<>();
         final List<?> all = observers instanceof final ArrayList<?> several ? several : observers != null ? List.of(observers) : List.of();
         for (final var observer : all) {
-            if (observer instanceof Awaiter) followers.add(observer);
+            if (observer instanceof Awaiter || observer instanceof Line) followers.add(observer);
             else if (waiterOf(observer) instanceof final Suspension suspension) followers.add(suspension);
         }
         return followers;
@@ -330,24 +367,26 @@ final class Fiber<T extends @Nullable Object> implements Runnable {
      * @return {@code false} if no thread takes it, in which case the caller dispatches it normally
      */
     private boolean offer(final Context target, final Suspension suspension) {
-        return visitAwaiters(awaiter -> awaiter.offer(target, suspension, false));
+        return visitAwaiters(target != runtime.async(), awaiter -> awaiter.offer(target, suspension, false));
     }
 
     /**
      * Visits the threads that are blocked until this fiber ends: those that await it, those that await the parent it
      * works for, and those that await another fiber that waits for one of these.
      *
+     * @param lines   whether to include fibers that wait for a lock one of these holds. Steps for the async context do
+     *                without, because a long line would be searched for every step although other workers are free
      * @param visitor returns whether to stop
      * @return whether the visitor stopped
      */
-    private boolean visitAwaiters(final Predicate<Awaiter> visitor) {
+    private boolean visitAwaiters(final boolean lines, final Predicate<Awaiter> visitor) {
         Set<Fiber<?>> visited = null;
         ArrayDeque<Fiber<?>> remaining = null;
         Fiber<?> fiber = this;
         while (fiber != null) {
             final var waiting = fiber.awaiter;
             if (waiting != null && visitor.test(waiting)) return true;
-            if (fiber.followed) {
+            if ((fiber.links & (lines ? FOLLOWED | HOLDS : FOLLOWED)) != 0) {
                 if (visited == null) {
                     visited = Collections.newSetFromMap(new IdentityHashMap<>());
                     remaining = new ArrayDeque<>();
@@ -358,6 +397,9 @@ final class Fiber<T extends @Nullable Object> implements Runnable {
                             if (visitor.test(other)) return true;
                         } else if (follower instanceof final Suspension suspension && suspension.fiber.isWaitingIn(suspension)) {
                             remaining.add(suspension.fiber);
+                        } else if (lines && follower instanceof final Line line) {
+                            for (final var next : line.waiting())
+                                if (next.fiber.isWaitingIn(next)) remaining.add(next.fiber);
                         }
                     }
                 } else {
@@ -371,21 +413,28 @@ final class Fiber<T extends @Nullable Object> implements Runnable {
     }
 
     /**
-     * Offers the continuations that are already queued for a context to the threads blocked until they ran. Called
-     * after a thread or another fiber started to wait for this fiber, because the queue may belong to that thread.
+     * Lets the threads that are blocked until this fiber ends look for steps that are queued for them already. Called
+     * after a thread or another fiber started to wait for this fiber, or this fiber for a lock.
+     *
+     * @param where the runtime of the fibers that may have such steps
      */
-    void offerQueued() {
-        if (exitNow() != null || !visitAwaiters(awaiter -> true)) return;
-        runtime.forEachFiber(Fiber::offerAgain);
-    }
-
-    private void offerAgain() {
-        final var suspension = waitingIn(state);
-        if (suspension == null || suspension.arrive == null) return;
-        visitAwaiters(awaiter -> {
-            awaiter.offer(suspension.arrive, suspension, true);
+    void offerQueued(final EffectRuntime where) {
+        if (exitNow() != null) return;
+        visitAwaiters(true, awaiter -> {
+            awaiter.lookIn(where);
             return false;
         });
+    }
+
+    /**
+     * Offers the continuation of this fiber that is queued for a context to a blocked thread, if the thread is in that
+     * context and waits for this fiber. Called by that thread.
+     */
+    void offerAgain(final Awaiter awaiter) {
+        final var suspension = waitingIn(state);
+        if (suspension == null || suspension.arrive == null || !awaiter.isIn(suspension.arrive)) return;
+        if (visitAwaiters(suspension.arrive != runtime.async(), other -> other == awaiter))
+            awaiter.offer(suspension.arrive, suspension, true);
     }
 
     private boolean isWaitingIn(final Suspension suspension) {
@@ -1044,6 +1093,20 @@ final class Fiber<T extends @Nullable Object> implements Runnable {
         @Override
         public void accept(final Exit<?> outcome) {
             suspension.accept(Exit.success(outcome));
+        }
+    }
+
+    /**
+     * The fibers that wait until another one lets go of a lock or permit. The holder keeps it among its observers.
+     */
+    interface Line extends Consumer<Exit<?>> {
+        /**
+         * Returns where the fibers wait. Must not be called while holding the monitor of a fiber.
+         */
+        List<Suspension> waiting();
+
+        @Override
+        default void accept(final Exit<?> outcome) {
         }
     }
 

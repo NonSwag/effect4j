@@ -7,9 +7,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -112,6 +114,69 @@ class SharedWaitTest extends EffectTestBase {
         }).get(10, TimeUnit.SECONDS);
         assertEquals("fake-sync", name);
         assertTrue(other.await(5, TimeUnit.SECONDS));
+    }
+
+    private void assertServesHolder(final boolean queued, final UnaryOperator<Effect<String>> locked) throws Exception {
+        final var held = new CountDownLatch(1);
+        final var threads = new CopyOnWriteArrayList<String>();
+        final var value = onSync(queued, () -> {
+            locked.apply(Effect.run(held::countDown).andThen(work(queued)).tap(threads::add)).fork();
+            assertTrue(held.await(5, TimeUnit.SECONDS));
+            return "mine";
+        }, mine -> locked.apply(Effect.succeed(mine)).await(WAIT));
+        assertEquals("mine", value);
+        assertEquals(List.of("fake-sync"), threads);
+        assertEquals(1, steps.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void holderOfAKey(final boolean queued) throws Exception {
+        final var locks = new KeyedLock<String>();
+        assertServesHolder(queued, effect -> locks.run("key", effect));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void holderOfAKeyTakenWithoutWaiting(final boolean queued) throws Exception {
+        final var locks = new KeyedLock<String>();
+        assertServesHolder(queued, effect -> effect instanceof Op.Succeed<String> ? locks.run("key", effect)
+                : locks.runOrElse("key", effect, Effect.fail(new IllegalStateException())));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void holderOfAPermit(final boolean queued) throws Exception {
+        final var semaphore = new Semaphore(1);
+        assertServesHolder(queued, semaphore::run);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void everyoneInFrontInTheLine(final boolean queued) throws Exception {
+        final var locks = new KeyedLock<String>();
+        final var value = onSync(queued, () -> {
+            for (int i = 0; i < 5; i++) locks.run("key", work(queued)).fork();
+            return "last";
+        }, last -> locks.run("key", Effect.succeed(last)).await(WAIT));
+        assertEquals("last", value);
+        assertEquals(5, steps.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void holderThatWaitsForAnotherHolder(final boolean queued) throws Exception {
+        final var locks = new KeyedLock<String>();
+        final var semaphore = new Semaphore(1);
+        final var value = onSync(queued, () -> {
+            semaphore.run(work(queued)).fork();
+            Thread.sleep(10);
+            locks.run("key", semaphore.run(work(queued))).fork();
+            Thread.sleep(10);
+            return "last";
+        }, last -> locks.run("key", Effect.succeed(last)).runAsync().join().await(WAIT));
+        assertEquals("last", value);
+        assertEquals(2, steps.get());
     }
 
     @Test

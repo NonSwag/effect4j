@@ -45,7 +45,7 @@ final class Cached<T extends @Nullable Object> implements Op.Registrar {
         }
         run.observe(resume);
         if (first) run.start();
-        else run.offerQueued();
+        else run.offerQueued(run.runtime);
         return null;
     }
 

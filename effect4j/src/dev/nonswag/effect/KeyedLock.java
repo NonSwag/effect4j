@@ -5,7 +5,9 @@ import org.jetbrains.annotations.Contract;
 import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -25,13 +27,13 @@ import java.util.function.Consumer;
  * }
  * }</pre>
  * An effect that uses its key again inside of itself fails with an {@link IllegalStateException}, because it would wait
- * for itself. This is not noticed across {@link Effect#runAsync()}. The effect should also not contain steps for the
- * main thread: if that thread awaits another effect with the same key, both wait until the await times out.
+ * for itself. This is not noticed across {@link Effect#runAsync()}. The effect may contain steps for the main thread: if
+ * that thread awaits another effect with the same key, it runs them itself.
  *
  * @param <K> the type of the keys, which are compared with {@link Object#equals(Object)}
  */
 public final class KeyedLock<K> {
-    private final Map<K, ArrayDeque<Ticket>> queues = new HashMap<>();
+    private final Map<K, Queue> queues = new HashMap<>();
 
     /**
      * Creates a lock on which nobody waits.
@@ -77,10 +79,12 @@ public final class KeyedLock<K> {
         return Effect.acquireUseRelease(new Op.Inspect<>(fiber -> {
             final var ticket = new Ticket();
             ticket.owner = fiber;
+            final var queue = new Queue();
+            queue.tickets.add(ticket);
             synchronized (queues) {
-                if (queues.containsKey(key)) return Effect.<@Nullable Ticket>succeed(null);
-                queues.computeIfAbsent(key, ignored -> new ArrayDeque<>()).add(ticket);
+                if (queues.putIfAbsent(key, queue) != null) return Effect.<@Nullable Ticket>succeed(null);
             }
+            fiber.hold(queue);
             return Effect.<@Nullable Ticket>succeed(ticket);
         }), ticket -> ticket != null ? effect : fallback, ticket -> Effect.run(() -> {
             if (ticket != null) leave(key, ticket);
@@ -92,15 +96,21 @@ public final class KeyedLock<K> {
             ticket.owner = fiber;
             ticket.resume = resume;
             final boolean first;
+            final Queue queue;
             synchronized (queues) {
-                final var queue = queues.computeIfAbsent(key, ignored -> new ArrayDeque<>());
-                first = queue.isEmpty();
-                if (!first && Objects.requireNonNull(queue.element().owner).isAncestorOf(fiber)) {
+                queue = queues.computeIfAbsent(key, ignored -> new Queue());
+                first = queue.tickets.isEmpty();
+                if (!first && Objects.requireNonNull(queue.tickets.element().owner).isAncestorOf(fiber)) {
                     throw new IllegalStateException("The effect already holds the key " + key + " and would wait for itself");
                 }
-                queue.add(ticket);
+                queue.tickets.add(ticket);
             }
-            if (first) resume.accept(Exit.success(null));
+            if (first) {
+                fiber.hold(queue);
+                resume.accept(Exit.success(null));
+            } else {
+                fiber.offerQueued(fiber.runtime);
+            }
             return null;
         });
     }
@@ -112,17 +122,38 @@ public final class KeyedLock<K> {
      * grows its stack.
      */
     private void leave(final K key, final Ticket ticket) {
-        final Consumer<Exit<?>> next;
+        final Queue queue;
+        final Ticket next;
         synchronized (queues) {
-            final var queue = queues.get(key);
+            queue = queues.get(key);
             if (queue == null) return;
-            final var held = queue.peek() == ticket;
-            queue.remove(ticket);
-            if (queue.isEmpty()) queues.remove(key);
-            if (!held || queue.isEmpty()) return;
-            next = Objects.requireNonNull(queue.element().resume);
+            final var held = queue.tickets.peek() == ticket;
+            queue.tickets.remove(ticket);
+            if (queue.tickets.isEmpty()) queues.remove(key);
+            if (!held) return;
+            next = queue.tickets.peek();
         }
-        Fiber.resumeLater(next, Exit.success(null));
+        Objects.requireNonNull(ticket.owner).release(queue);
+        if (next == null) return;
+        Objects.requireNonNull(next.owner).hold(queue);
+        Fiber.resumeLater(Objects.requireNonNull(next.resume), Exit.success(null));
+    }
+
+    /**
+     * The holder of a key, followed by those that wait for it.
+     */
+    private final class Queue implements Fiber.Line {
+        private final ArrayDeque<Ticket> tickets = new ArrayDeque<>(2);
+
+        @Override
+        public List<Fiber.Suspension> waiting() {
+            synchronized (queues) {
+                final var waiting = new ArrayList<Fiber.Suspension>(tickets.size());
+                for (final var ticket : tickets)
+                    if (ticket != tickets.peek()) waiting.add((Fiber.Suspension) Objects.requireNonNull(ticket.resume));
+                return waiting;
+            }
+        }
     }
 
     private static final class Ticket {

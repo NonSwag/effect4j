@@ -52,3 +52,4 @@ Memory of one effect while it is kept:
 - The spin wait in `Fiber.resume`, where a context runs a step before the switch to it is registered, was not measured on its own.
 - An awaiting thread that enters a context it was not in when the await began is not noticed. A blocked thread cannot do that by itself.
 - Of the 352 bytes of a waiting effect, 64 are the effect itself, 96 the fiber, 40 what it waits in, 48 the entry of the `Cleaner`, 32 the stack and about 40 the entry in the list of running effects. Less would need a list of running effects with locks and a replacement for the `Cleaner` whose thread keeps the class loader of a plugin alive.
+- Connecting the holder of a key or permit to those that wait for it, since 0.1.1, makes 100 effects waiting for the same key about 10 % slower. It is done outside of the monitor of the lock, because threads that wait for the monitor cost more than the connection.

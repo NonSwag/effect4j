@@ -2,7 +2,7 @@
 
 What is missing in effect4j and what could be better, the highest priority first. An item is removed in the commit that finishes it.
 
-- [ ] **Locks held by effects that need the waiting thread.** If the main thread awaits an effect that waits for a `KeyedLock` or `Semaphore`, it does not run the steps the holder has for the main thread, so both wait until the limit. Let whoever waits for a lock follow its holder, like `cached()` and handles do.
+Nothing is planned right now.
 
 ## Not planned
 

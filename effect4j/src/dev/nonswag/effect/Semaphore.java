@@ -22,6 +22,7 @@ import java.util.function.Consumer;
  * one collection only, see {@link Effect#forEach(java.util.Collection, int, java.util.function.Function)}.
  */
 public final class Semaphore {
+    private final Fiber.Line line = this::waiting;
     private final ArrayDeque<Ticket> queue = new ArrayDeque<>();
     private final int permits;
     private int available;
@@ -84,14 +85,24 @@ public final class Semaphore {
 
     private Effect<@Nullable Void> enter(final Ticket ticket) {
         return new Op.Async<>("a permit", (fiber, resume) -> {
+            ticket.owner = fiber;
             ticket.resume = resume;
+            final boolean granted;
             synchronized (queue) {
-                ticket.granted = queue.isEmpty() && ticket.permits <= available;
-                if (ticket.granted) available -= ticket.permits;
-                else queue.add(ticket);
-                if (!ticket.granted) return null;
+                granted = queue.isEmpty() && ticket.permits <= available;
+                ticket.granted = granted;
+                if (granted) {
+                    available -= ticket.permits;
+                } else {
+                    queue.add(ticket);
+                }
             }
-            resume.accept(Exit.success(null));
+            if (granted) {
+                fiber.hold(line);
+                resume.accept(Exit.success(null));
+            } else {
+                fiber.offerQueued(fiber.runtime);
+            }
             return null;
         });
     }
@@ -102,9 +113,14 @@ public final class Semaphore {
      */
     private void leave(final Ticket ticket) {
         final List<Ticket> next = new ArrayList<>(1);
+        final boolean held;
         synchronized (queue) {
-            if (ticket.granted) available += ticket.permits;
-            else queue.remove(ticket);
+            held = ticket.granted;
+            if (held) {
+                available += ticket.permits;
+            } else {
+                queue.remove(ticket);
+            }
             while (!queue.isEmpty() && queue.element().permits <= available) {
                 final var granted = queue.remove();
                 granted.granted = true;
@@ -112,15 +128,26 @@ public final class Semaphore {
                 next.add(granted);
             }
         }
+        if (held) Objects.requireNonNull(ticket.owner).release(line);
         for (final var granted : next) {
+            Objects.requireNonNull(granted.owner).hold(line);
             final var resume = Objects.requireNonNull(granted.resume);
             Fiber.resumeLater(resume, Exit.success(null));
+        }
+    }
+
+    private List<Fiber.Suspension> waiting() {
+        synchronized (queue) {
+            final var waiting = new ArrayList<Fiber.Suspension>(queue.size());
+            for (final var ticket : queue) waiting.add((Fiber.Suspension) Objects.requireNonNull(ticket.resume));
+            return waiting;
         }
     }
 
     private static final class Ticket {
         private final int permits;
         private boolean granted;
+        private @Nullable Fiber<?> owner;
         private @Nullable Consumer<Exit<?>> resume;
 
         private Ticket(final int permits) {
