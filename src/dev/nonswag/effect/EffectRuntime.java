@@ -126,7 +126,7 @@ public final class EffectRuntime implements AutoCloseable {
     }
 
     /**
-     * Returns the context of {@link Effect#sync}: the server thread, or the global region on Folia.
+     * Returns the context of {@link Effect#sync}: the main thread of the application.
      *
      * @return the sync context
      */

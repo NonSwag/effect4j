@@ -69,7 +69,7 @@ class AwaitTest extends EffectTestBase {
     }
 
     @Test
-    void syncEffectsRunInlineWhenAwaitedOnTheServerThread() throws Exception {
+    void syncEffectsRunInlineWhenAwaitedOnTheMainThread() throws Exception {
         final var result = syncExecutor.submit(() -> Effect.sync(EffectTestBase::thread).await(WAIT)).get(10, TimeUnit.SECONDS);
         assertEquals("fake-sync", result);
     }
@@ -124,7 +124,7 @@ class AwaitTest extends EffectTestBase {
     }
 
     @Test
-    void handleAwaitOnTheServerThreadRunsStepsOfChildrenCreatedBeforeTheAwait() throws Exception {
+    void handleAwaitOnTheMainThreadRunsStepsOfChildrenCreatedBeforeTheAwait() throws Exception {
         final var release = new CountDownLatch(1);
         final var handle = Effect.async(() -> {
             release.await();

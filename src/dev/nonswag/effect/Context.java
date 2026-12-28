@@ -8,7 +8,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
- * Where the steps of an effect run: the server thread, a region, an entity's scheduler, an async worker pool, and so on.
+ * Where the steps of an effect run: the main thread of an application, an event loop, an async worker pool, and so on.
  * <p>
  * When an effect switches to a context it is already in, it continues without a hop.
  */
@@ -30,8 +30,8 @@ public interface Context {
 
     /**
      * Schedules a task in this context. An implementation must eventually call exactly one of
-     * {@code task.run()} or {@code rejected.accept(reason)}, once, and never both; for example an entity scheduler
-     * rejects the task when the entity is removed.
+     * {@code task.run()} or {@code rejected.accept(reason)}, once, and never both; for example an executor
+     * rejects the task when it was shut down.
      *
      * @param task     the task to run in this context
      * @param rejected called instead of the task when it cannot run
@@ -52,7 +52,7 @@ public interface Context {
 
     /**
      * Creates a context backed by an executor, with its own check for whether a thread is in it, such as
-     * {@code Bukkit::isPrimaryThread}.
+     * {@code SwingUtilities::isEventDispatchThread}.
      *
      * @param name      the name of the context
      * @param executor  the executor running its tasks

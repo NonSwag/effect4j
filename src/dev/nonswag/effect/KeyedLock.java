@@ -19,12 +19,12 @@ import java.util.function.Consumer;
  * <pre>{@code
  * private final KeyedLock<UUID> locks = new KeyedLock<>();
  *
- * Effect<Integer> addPoint(UUID player) {
- *     return locks.run(player, Effect.async(() -> database.load(player))
- *             .thenAsync(points -> database.save(player, points + 1)));
+ * Effect<Integer> addPoint(UUID user) {
+ *     return locks.run(user, Effect.async(() -> database.load(user))
+ *             .thenAsync(points -> database.save(user, points + 1)));
  * }
  * }</pre>
- * The effect must not use the same key again, it would wait for itself. It should also not contain steps for the server
+ * The effect must not use the same key again, it would wait for itself. It should also not contain steps for the main
  * thread: if that thread awaits another effect with the same key, both wait until the await times out.
  *
  * @param <K> the type of the keys, which are compared with {@link Object#equals(Object)}

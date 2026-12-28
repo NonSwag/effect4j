@@ -16,13 +16,11 @@ Each of these was reproduced with a small program against version 0.1.0.
 
 These change the API or its behavior, so they are cheapest now.
 
-- [ ] **Run on a runtime of one's own:** `runAsync(runtime)`, `fork(runtime)`, `await(runtime, timeout)` and `toFuture(runtime)`. Today only one runtime can be installed per copy of the library, so two applications or plugins that share the library cannot both have a sync context, and tests cannot run in parallel.
+- [ ] **Run on a runtime of one's own:** `runAsync(runtime)`, `fork(runtime)`, `await(runtime, timeout)` and `toFuture(runtime)`. Today only one runtime can be installed per copy of the library, so two components that share the library cannot both have a sync context, and tests cannot run in parallel.
 - [ ] **Decide what recovery does with bugs.** `recover`, `catchAll`, `orElse` and `retry` also handle defects, including `StackOverflowError` and `OutOfMemoryError`, so a bug can disappear behind a fallback value. Either only handle failures and timeouts by default, with a separate operator for defects, or at least let fatal errors through.
 - [ ] **Work with causes, not only throwables:** `Effect.failCause(cause)`, `catchCause` and `tapCause`, and a way back from an `Exit` (`Effect.fromExit`). `Cause.Kind` cannot be reached from the recovery operators today.
 - [ ] **Interrupt blocking steps.** Cancelling an effect waits for the running step, so `Thread.sleep` or a blocking read keeps going. Add an opt-in `Effect.interruptible(callable)` that interrupts the thread, and keep the default.
-- [ ] **Remove Minecraft from the core documentation.** The Javadoc explains `sync` as "the server thread (the global region on Folia)"; describe it as the main thread of the application and keep the server as an example.
 - [ ] **Publish `dev.nonswag:effect4j`:** decide on the repository (Maven Central needs developers and signatures), add release automation, then move ServiceIO from its Git dependency to the published version.
-- [ ] **Decide on the license.** The code came from ServiceIO under GPL-3.0-or-later. A library that others are meant to embed usually has a permissive license.
 
 ## Missing features
 

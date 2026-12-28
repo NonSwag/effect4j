@@ -22,17 +22,17 @@ class ContextTest extends EffectTestBase {
     @Test
     void stepsRunInTheirContexts() {
         final var threads = new CopyOnWriteArrayList<String>();
-        final var region = singleThread("fake-region");
+        final var other = singleThread("fake-other");
         Effect.async(() -> threads.add(thread()))
                 .thenSync(ignored -> threads.add(thread()))
                 .map(ignored -> threads.add(thread()))
-                .thenOn(region, ignored -> threads.add(thread()))
+                .thenOn(other, ignored -> threads.add(thread()))
                 .thenAsync(ignored -> threads.add(thread()))
                 .await(WAIT);
         assertTrue(threads.getFirst().startsWith("fake-async-"), threads.toString());
         assertEquals("fake-sync", threads.get(1));
         assertEquals("fake-sync", threads.get(2));
-        assertEquals("fake-region", threads.get(3));
+        assertEquals("fake-other", threads.get(3));
         assertTrue(threads.get(4).startsWith("fake-async-"), threads.toString());
     }
 
@@ -77,12 +77,12 @@ class ContextTest extends EffectTestBase {
 
     @Test
     void onMovesAWholeEffect() {
-        final var region = singleThread("fake-region-2");
+        final var other = singleThread("fake-other-2");
         final var threads = Effect.of(EffectTestBase::thread)
                 .map(first -> List.of(first, thread()))
-                .on(region)
+                .on(other)
                 .await(WAIT);
-        assertEquals(List.of("fake-region-2", "fake-region-2"), threads);
+        assertEquals(List.of("fake-other-2", "fake-other-2"), threads);
     }
 
     @Test

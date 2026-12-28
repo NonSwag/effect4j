@@ -2,12 +2,12 @@
 
 `Effect<T>` describes work that produces a `T` or fails. It replaces `CompletableFuture`: it handles errors in one place, says on which thread each step runs, and reports failures nobody looks at. It needs Java 21 and has no runtime dependencies. The design and its trade-offs are in [ADR 1](docs/adr/0001-effects.md), what is missing in the [roadmap](ROADMAP.md).
 
-It is not published yet. The coordinates will be `dev.nonswag:effect4j`, the package and module are `dev.nonswag.effect`. The contexts for Paper and Folia (`PaperEffects`) are the `effect-paper` module of [ServiceIO](https://github.com/TheNextLvl-net/service-io).
+It is not published yet. The coordinates will be `dev.nonswag:effect4j`, the package and module are `dev.nonswag.effect`. For Minecraft servers there is [`effect-paper`](https://github.com/TheNextLvl-net/service-io), a separate module.
 
 ## Three things to know
 
 1. **An effect is a recipe, not a running task.** Building one runs nothing; run it with `runAsync()`, `fork()`, `await(timeout)` or `toFuture()`. Every run runs it again. An effect you build and drop never runs; IntelliJ warns about this ("result of method call ignored"), because every builder method is marked `@Contract(pure = true)`.
-2. **Every step runs in a context.** `Effect.sync` runs on the server thread (the global region on Folia), `Effect.async` on a worker, `Effect.on(context, …)` anywhere else, such as `PaperEffects.entity(player)`. A step without a context runs where the previous step ended. Switching to the context you are already in costs nothing.
+2. **Every step runs in a context.** `Effect.sync` runs on the main thread of the application, `Effect.async` on a worker, `Effect.on(context, …)` anywhere else. A step without a context runs where the previous step ended. Switching to the context you are already in costs nothing.
 3. **Failures flow down the chain** until something handles them. Unhandled failures of effects nobody looks at are logged.
 
 ## Cheat sheet
@@ -17,7 +17,7 @@ It is not published yet. The coordinates will be `dev.nonswag:effect4j`, the pac
 | `completedFuture(v)`                          | `Effect.succeed(v)`                             |
 | `failedFuture(e)`                             | `Effect.fail(e)`                                |
 | `supplyAsync(supplier)`                       | `Effect.async(callable)`                        |
-| `Bukkit.getScheduler().runTask(plugin, r)`    | `Effect.sync(action)`                           |
+| `SwingUtilities.invokeLater(r)`               | `Effect.sync(action)`                           |
 | `thenApply(f)`                                | `map(f)`                                        |
 | `thenApplyAsync(f)` / back to the main thread | `thenAsync(f)` / `thenSync(f)`                  |
 | `thenCompose(f)`                              | `flatMap(f)`                                    |
@@ -30,29 +30,29 @@ It is not published yet. The coordinates will be `dev.nonswag:effect4j`, the pac
 | `thenCombine(other, f)`                       | `zip(other, f)`                                 |
 | `join()` / `get(timeout)`                     | `await(Duration)`                               |
 | `cancel(…)`                                   | `runAsync().cancel()`                           |
-| a future from another plugin                  | `Effect.fromFuture(() -> api.load(id))`         |
+| a future from another library                 | `Effect.fromFuture(() -> api.load(id))`         |
 | `new CompletableFuture<>()` completed later   | `Effect.callback(resume -> …)`                  |
 | an API that wants a future                    | `effect.toFuture()`                             |
 
 ## Common patterns
 
-**Load something asynchronously, then touch an entity on its own thread.**
+**Load something asynchronously, then show it on the main thread.**
 
 ```java
-Effect.async(() -> database.loadProfile(player.getUniqueId()))
-        .thenOn(PaperEffects.entity(player), profile -> {
-            player.displayName(profile.name());
+Effect.async(() -> database.loadProfile(id))
+        .thenSync(profile -> {
+            label.setText(profile.name());
             return profile;
         })
         .fork();
 ```
 
-If the player leaves before the second step runs, the effect fails with `EntityRemovedException` instead of silently dropping the step, and `fork()` logs it.
+If loading fails, the second step does not run, and `fork()` logs the failure. `thenOn(context, …)` runs a step in any other context; if the context refuses the step, the effect fails instead of silently dropping it.
 
 **Bound the time something may take.**
 
 ```java
-Effect.fromFuture(() -> economy.loadAccount(uuid))
+Effect.fromFuture(() -> client.loadAccount(id))
         .timeout(Duration.ofSeconds(5))
         .recover(TimeoutException.class, e -> Optional.empty())
 ```
@@ -80,20 +80,20 @@ Effect.async(() -> openConnection())
 
 If the effect is interrupted while `openConnection` runs, the connection is not closed yet, see the [roadmap](ROADMAP.md).
 
-**Block at a legacy boundary.** Synchronous APIs such as Vault cannot return an effect:
+**Block at a legacy boundary.** Synchronous APIs cannot return an effect:
 
 ```java
-public double getBalance(OfflinePlayer player) {
+public double getBalance(UUID user) {
     try {
-        return loadBalance(player).await(Duration.ofSeconds(5));
+        return loadBalance(user).await(Duration.ofSeconds(5));
     } catch (EffectException e) {
-        logger.warn("Could not load the balance of {}", player.getName(), e);
+        logger.warn("Could not load the balance of {}", user, e);
         return 0;
     }
 }
 ```
 
-`await` never waits longer than its limit, restores the interrupt flag and cancels the effect when it gives up. Called on the server thread for an effect that needs the server thread, it runs those steps itself instead of deadlocking.
+`await` never waits longer than its limit, restores the interrupt flag and cancels the effect when it gives up. Called on the main thread for an effect that needs the main thread, it runs those steps itself instead of deadlocking.
 
 **Wait for a callback.** APIs that report through a callback, or anything else that is not an effect:
 
@@ -156,13 +156,6 @@ var runtime = EffectRuntime.builder()
 runtime.close(); // pending effects fail with an interruption
 ```
 
-On Paper and Folia, install the runtime when the plugin is enabled and uninstall it when it is disabled:
-
-```java
-PaperEffects.install(this);   // onEnable
-PaperEffects.uninstall();     // onDisable: pending effects fail with an interruption
-```
-
 Tests install their own runtime with fake contexts:
 
 ```java
@@ -177,4 +170,4 @@ runtime.close();
 
 ## License
 
-GPL-3.0-or-later, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).

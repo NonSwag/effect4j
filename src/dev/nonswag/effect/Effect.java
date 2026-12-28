@@ -30,7 +30,7 @@ import java.util.function.Supplier;
  * again. An effect that is created and then dropped therefore never runs, which static analysis reports because all
  * methods that only build effects are marked {@code @Contract(pure = true)}.
  * <p>
- * Each step runs in a {@link Context}: {@link #sync} steps on the server thread, {@link #async} steps on a worker,
+ * Each step runs in a {@link Context}: {@link #sync} steps on the main thread, {@link #async} steps on a worker,
  * {@link #on} steps wherever the given context runs them. A step without a context of its own runs where the
  * previous step ended, and an effect that has not chosen a context starts on the thread that runs it.
  *
@@ -97,7 +97,7 @@ public abstract class Effect<T extends @Nullable Object> {
     }
 
     /**
-     * Creates an effect that calls a function on the server thread (the global region on Folia).
+     * Creates an effect that calls a function on the main thread.
      *
      * @param callable the function
      * @param <T>      the type of the value
@@ -111,7 +111,7 @@ public abstract class Effect<T extends @Nullable Object> {
     }
 
     /**
-     * Creates an effect that performs an action on the server thread (the global region on Folia).
+     * Creates an effect that performs an action on the main thread.
      *
      * @param action the action
      * @return an effect performing {@code action} in the sync context
@@ -433,7 +433,7 @@ public abstract class Effect<T extends @Nullable Object> {
     }
 
     /**
-     * Transforms the value on the server thread (the global region on Folia).
+     * Transforms the value on the main thread.
      *
      * @param mapper the transformation
      * @param <R>    the type of the new value
@@ -753,7 +753,7 @@ public abstract class Effect<T extends @Nullable Object> {
      * synchronous legacy APIs that cannot return an effect or a future.
      * <p>
      * If a step needs the context the calling thread is in, the calling thread runs it while it waits, so waiting on
-     * the server thread for an effect that comes back to the server thread does not deadlock. On timeout or when the
+     * the main thread for an effect that comes back to the main thread does not deadlock. On timeout or when the
      * calling thread is interrupted, the effect is interrupted too.
      *
      * @param timeout how long to wait at most

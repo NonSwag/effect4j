@@ -6,7 +6,7 @@
   "description": "Lazy, composable descriptions of work with first-class thread contexts",
   "java": 25,
   "target": 21,
-  "license": "GPL-3.0-or-later",
+  "license": "MIT",
   "url": "https://github.com/NonSwag/effect4j",
   "dev": {
     "org.jetbrains:annotations": "^26.1.0",
