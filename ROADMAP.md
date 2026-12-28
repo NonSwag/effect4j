@@ -2,8 +2,7 @@
 
 What is missing in effect4j and what could be better, the highest priority first. An item is removed in the commit that finishes it.
 
-- [ ] **Shared runs on an awaiting thread.** If the main thread awaits a `cached()` effect that another effect already started, it does not run the steps the shared run has for the main thread, and both wait until the limit. The same goes for `Handle.exit()` and `Handle.join()`. Let every fiber that waits for another one offer its awaiting thread.
-- [ ] **Memory of waiting effects.** An effect that waits takes about 400 bytes, a `CompletableFuture` 24. Look at the fiber, its entry in the runtime and the watch on its handle, see [ADR 2](docs/adr/0002-cost-of-effects.md).
+- [ ] **Locks held by effects that need the waiting thread.** If the main thread awaits an effect that waits for a `KeyedLock` or `Semaphore`, it does not run the steps the holder has for the main thread, so both wait until the limit. Let whoever waits for a lock follow its holder, like `cached()` and handles do.
 
 ## Not planned
 

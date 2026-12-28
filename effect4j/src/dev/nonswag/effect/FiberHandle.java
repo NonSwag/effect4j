@@ -20,7 +20,7 @@ final class FiberHandle<T extends @Nullable Object> implements Handle<T> {
 
     FiberHandle(final Fiber<T> fiber) {
         this.fiber = fiber;
-        if (fiber.canFailUnobserved()) fiber.watch(CLEANER.register(this, fiber::abandon));
+        if (fiber.canFailUnobserved()) fiber.watch(CLEANER.register(this, fiber));
     }
 
     @Override
@@ -60,5 +60,10 @@ final class FiberHandle<T extends @Nullable Object> implements Handle<T> {
     @Override
     public Effect<T> join() {
         return Effects.join(fiber);
+    }
+
+    @Override
+    public Effect<Exit<T>> exit() {
+        return Effects.exit(fiber);
     }
 }

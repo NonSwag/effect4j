@@ -21,23 +21,28 @@ final class Effects {
      * @param owned    whether the caller owns the fiber, in which case a timeout or interruption cancels it
      */
     static <T extends @Nullable Object> T await(final Fiber<T> fiber, final Awaiter awaiter, final long deadline, final Duration timeout, final boolean owned) {
-        if (!owned) fiber.attach(awaiter);
-        fiber.observe(exit -> awaiter.wake());
+        fiber.observe(awaiter);
+        if (!owned) fiber.offerQueued();
         final Exit<T> exit;
         try {
             exit = awaiter.await(fiber, deadline);
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
-            fiber.detach(awaiter);
+            stop(fiber, awaiter, owned);
             if (owned) fiber.interrupt("The awaiting thread was interrupted");
             throw new EffectException(Cause.interruption("The awaiting thread was interrupted"));
         }
-        fiber.detach(awaiter);
         if (exit == null) {
+            stop(fiber, awaiter, owned);
             if (owned) fiber.interrupt("Timed out after " + timeout);
             throw new EffectException(Cause.timeout(timeout));
         }
         return exit.getOrThrow();
+    }
+
+    private static void stop(final Fiber<?> fiber, final Awaiter awaiter, final boolean owned) {
+        if (owned) fiber.detach();
+        fiber.forget(awaiter);
     }
 
 
@@ -71,11 +76,23 @@ final class Effects {
     }
 
     /**
-     * Returns an effect that waits for a fiber's outcome.
+     * Returns an effect that waits for a fiber and ends like it.
      */
     static <T extends @Nullable Object> Effect<T> join(final Fiber<T> fiber) {
         return new Op.Async<>("another effect", (parent, resume) -> {
-            fiber.observe(resume::accept);
+            fiber.observe(resume);
+            fiber.offerQueued();
+            return null;
+        });
+    }
+
+    /**
+     * Returns an effect that waits for a fiber and has its outcome as the value.
+     */
+    static <T extends @Nullable Object> Effect<Exit<T>> exit(final Fiber<T> fiber) {
+        return new Op.Async<>("another effect", (parent, resume) -> {
+            fiber.observe(new Fiber.ExitFollower((Fiber.Suspension) resume));
+            fiber.offerQueued();
             return null;
         });
     }

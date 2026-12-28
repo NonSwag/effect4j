@@ -4,12 +4,17 @@ import org.jspecify.annotations.Nullable;
 
 import java.lang.ref.Cleaner;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * One run of an effect: interprets the operations of {@link Op} with an explicit stack, so chains of any length run
@@ -17,12 +22,12 @@ import java.util.function.Consumer;
  * <p>
  * Exactly one thread owns a running fiber. Ownership moves between threads only through compare-and-set on
  * {@link #state}: a fiber that waits is parked in a {@link Suspension}, and whoever resumes it first (the callback,
- * the context's task, or an interruption) takes it over; everyone later is ignored.
+ * the context's task, or an interruption) takes it over; everyone later is ignored. Before the start, the state is the
+ * effect to run.
  *
  * @param <T> the type of the value
  */
-final class Fiber<T extends @Nullable Object> {
-    private static final Object CREATED = new Object();
+final class Fiber<T extends @Nullable Object> implements Runnable {
     private static final Object RUNNING = new Object();
     private static final Object DONE = new Object();
     private static final Object RESTORE = new Object();
@@ -53,20 +58,19 @@ final class Fiber<T extends @Nullable Object> {
     }
 
     final EffectRuntime runtime;
-    private final Mode mode;
-    private volatile Object state = CREATED;
+    private final boolean forked;
+    private final boolean handled;
+    private volatile Object state;
     private @Nullable Object[] stack = EMPTY;
     private int depth;
 
-    private @Nullable Effect<T> start;
     private @Nullable Context context;
     private int uninterruptibleDepth;
     private volatile boolean uninterruptible;
     private final boolean shielded;
     private boolean interruptDelivered;
     private boolean stepInterrupted;
-    private volatile boolean interruptRequested;
-    private volatile String interruptReason = "interrupted";
+    private volatile @Nullable String interruptReason;
     volatile @Nullable Awaiter awaiter;
     private final @Nullable Fiber<?> parent;
     private @Nullable Thread interruptibleThread;
@@ -76,8 +80,11 @@ final class Fiber<T extends @Nullable Object> {
     FiberLocal.@Nullable Values locals;
 
     private @Nullable Exit<T> exit;
-    private @Nullable Consumer<? super Exit<T>> observer;
-    private @Nullable List<Consumer<? super Exit<T>>> moreObservers;
+    /**
+     * Nothing, one {@link Consumer}, or an {@link ArrayList} of them.
+     */
+    private @Nullable Object observers;
+    private volatile boolean followed;
     private boolean registered;
     private boolean direct;
     private boolean observed;
@@ -95,9 +102,10 @@ final class Fiber<T extends @Nullable Object> {
     ) {
         this.parent = parent;
         this.shielded = parent != null && parent.isProtected();
-        this.start = Objects.requireNonNull(start, "start");
+        this.state = Objects.requireNonNull(start, "start");
         this.runtime = runtime;
-        this.mode = mode;
+        this.forked = mode == Mode.FORK;
+        this.handled = mode == Mode.HANDLE;
         this.context = context;
         this.awaiter = awaiter;
         this.name = parent != null ? parent.name : null;
@@ -145,10 +153,10 @@ final class Fiber<T extends @Nullable Object> {
      * Runs the fiber on the calling thread until it completes or first waits.
      */
     void start() {
-        if (!STATE.compareAndSet(this, CREATED, RUNNING)) throw new IllegalStateException("Fiber already started");
+        final var effect = takeStart();
         registeredAt = runtime.clock().nanoTime();
         registered = runtime.register(this);
-        if (registered) run(null);
+        if (registered) run(effect);
         else reject();
     }
 
@@ -157,10 +165,15 @@ final class Fiber<T extends @Nullable Object> {
      * it waits for something or must not be interrupted, and only then looks up the current context, because most awaited effects do neither and end right here.
      */
     void startDirectly() {
-        if (!STATE.compareAndSet(this, CREATED, RUNNING)) throw new IllegalStateException("Fiber already started");
+        final var effect = takeStart();
         direct = !runtime.isClosed();
-        if (direct) run(null);
+        if (direct) run(effect);
         else reject();
+    }
+
+    private Effect<?> takeStart() {
+        if (state instanceof final Effect<?> effect && STATE.compareAndSet(this, effect, RUNNING)) return effect;
+        throw new IllegalStateException("Fiber already started");
     }
 
     private void reject() {
@@ -182,7 +195,6 @@ final class Fiber<T extends @Nullable Object> {
     private void interruptByClosing() {
         direct = false;
         interruptReason = CLOSED;
-        interruptRequested = true;
     }
 
     /**
@@ -190,7 +202,7 @@ final class Fiber<T extends @Nullable Object> {
      */
     private boolean isInterrupted() {
         if (direct && runtime.isClosed()) interruptByClosing();
-        return interruptRequested && !interruptDelivered && !uninterruptible;
+        return interruptReason != null && !interruptDelivered && !uninterruptible;
     }
 
     /**
@@ -223,23 +235,53 @@ final class Fiber<T extends @Nullable Object> {
     /**
      * Registers a callback for the end of the fiber, which does not count as observing the outcome.
      */
-    void onDone(final Runnable callback) {
+    void onDone(final Consumer<? super Exit<T>> callback) {
+        final Exit<T> done;
         synchronized (this) {
-            if (exit == null) {
-                addObserver(ignored -> callback.run());
-                return;
-            }
+            done = exit;
+            if (done == null) addObserver(callback);
         }
-        callback.run();
+        if (done != null) notify(callback, done);
     }
 
+    @SuppressWarnings("unchecked")
     private void addObserver(final Consumer<? super Exit<T>> observer) {
-        if (this.observer == null) {
-            this.observer = observer;
-            return;
+        if (observers == null) {
+            observers = observer;
+        } else if (observers instanceof final ArrayList<?> several) {
+            ((ArrayList<Object>) several).add(observer);
+        } else {
+            final var several = new ArrayList<>(4);
+            several.add(observers);
+            several.add(observer);
+            observers = several;
         }
-        if (moreObservers == null) moreObservers = new ArrayList<>(2);
-        moreObservers.add(observer);
+        if ((observer instanceof Awaiter && observer != awaiter) || waiterOf(observer) != null) followed = true;
+    }
+
+    /**
+     * Removes a thread that stopped waiting.
+     */
+    void forget(final Awaiter waiting) {
+        synchronized (this) {
+            if (observers == waiting) observers = null;
+            else if (observers instanceof final ArrayList<?> several) several.remove(waiting);
+        }
+    }
+
+    private synchronized List<Object> followers() {
+        final var followers = new ArrayList<>();
+        final List<?> all = observers instanceof final ArrayList<?> several ? several : observers != null ? List.of(observers) : List.of();
+        for (final var observer : all) {
+            if (observer instanceof Awaiter) followers.add(observer);
+            else if (waiterOf(observer) instanceof final Suspension suspension) followers.add(suspension);
+        }
+        return followers;
+    }
+
+    private static @Nullable Suspension waiterOf(final Object observer) {
+        if (observer instanceof final Suspension suspension) return suspension;
+        return observer instanceof ExitFollower(final var suspension) ? suspension : null;
     }
 
     /**
@@ -283,41 +325,91 @@ final class Fiber<T extends @Nullable Object> {
     }
 
     /**
-     * Lets an awaiting thread receive this fiber's continuations, unless another thread already does.
-     */
-    void attach(final Awaiter waiting) {
-        synchronized (this) {
-            if (awaiter == null) awaiter = waiting;
-        }
-    }
-
-    /**
-     * Hands a continuation to the thread waiting for this fiber, or else for the closest parent that is awaited, so
-     * that an await that started after a child was created still receives the child's continuations.
+     * Hands a continuation to a blocked thread that waits for this fiber, see {@link #visitAwaiters}.
      *
      * @return {@code false} if no thread takes it, in which case the caller dispatches it normally
      */
     private boolean offer(final Context target, final Suspension suspension) {
-        for (Fiber<?> fiber = this; fiber != null; fiber = fiber.parent) {
+        return visitAwaiters(awaiter -> awaiter.offer(target, suspension, false));
+    }
+
+    /**
+     * Visits the threads that are blocked until this fiber ends: those that await it, those that await the parent it
+     * works for, and those that await another fiber that waits for one of these.
+     *
+     * @param visitor returns whether to stop
+     * @return whether the visitor stopped
+     */
+    private boolean visitAwaiters(final Predicate<Awaiter> visitor) {
+        Set<Fiber<?>> visited = null;
+        ArrayDeque<Fiber<?>> remaining = null;
+        Fiber<?> fiber = this;
+        while (fiber != null) {
             final var waiting = fiber.awaiter;
-            if (waiting != null && waiting.offer(target, suspension, suspension::reject)) return true;
+            if (waiting != null && visitor.test(waiting)) return true;
+            if (fiber.followed) {
+                if (visited == null) {
+                    visited = Collections.newSetFromMap(new IdentityHashMap<>());
+                    remaining = new ArrayDeque<>();
+                }
+                if (visited.add(fiber)) {
+                    for (final var follower : fiber.followers()) {
+                        if (follower instanceof final Awaiter other) {
+                            if (visitor.test(other)) return true;
+                        } else if (follower instanceof final Suspension suspension && suspension.fiber.isWaitingIn(suspension)) {
+                            remaining.add(suspension.fiber);
+                        }
+                    }
+                } else {
+                    fiber = remaining.poll();
+                    continue;
+                }
+            }
+            fiber = fiber.parent != null || remaining == null ? fiber.parent : remaining.poll();
         }
         return false;
     }
 
     /**
-     * Stops handing continuations to an awaiting thread that stopped waiting.
+     * Offers the continuations that are already queued for a context to the threads blocked until they ran. Called
+     * after a thread or another fiber started to wait for this fiber, because the queue may belong to that thread.
      */
-    void detach(final Awaiter waiting) {
-        synchronized (this) {
-            if (awaiter == waiting) awaiter = null;
-        }
+    void offerQueued() {
+        if (exitNow() != null || !visitAwaiters(awaiter -> true)) return;
+        runtime.forEachFiber(Fiber::offerAgain);
+    }
+
+    private void offerAgain() {
+        final var suspension = waitingIn(state);
+        if (suspension == null || suspension.arrive == null) return;
+        visitAwaiters(awaiter -> {
+            awaiter.offer(suspension.arrive, suspension, true);
+            return false;
+        });
+    }
+
+    private boolean isWaitingIn(final Suspension suspension) {
+        return waitingIn(state) == suspension;
+    }
+
+    private static @Nullable Suspension waitingIn(final Object state) {
+        if (state instanceof final Suspension suspension) return suspension;
+        return state instanceof Suspension.Registering(final var suspension) ? suspension : null;
     }
 
     /**
-     * Called when the {@link Handle} of this fiber became unreachable.
+     * Stops handing continuations to the thread that started this fiber and stopped waiting.
      */
-    void abandon() {
+    void detach() {
+        awaiter = null;
+    }
+
+    /**
+     * Called when the {@link Handle} of this fiber became unreachable. The fiber itself is the action of the cleaner to
+     * save an object.
+     */
+    @Override
+    public void run() {
         final Exit<T> done;
         synchronized (this) {
             abandoned = true;
@@ -332,9 +424,8 @@ final class Fiber<T extends @Nullable Object> {
      * Asks the fiber to stop. It stops before its next step, or at once if it is waiting; finalizers still run.
      */
     void interrupt(final String reason) {
-        if (interruptRequested) return;
+        if (interruptReason != null) return;
         interruptReason = reason;
-        interruptRequested = true;
         while (true) {
             final var current = state;
             if (current instanceof Suspension.Registering registering) {
@@ -374,9 +465,19 @@ final class Fiber<T extends @Nullable Object> {
      */
     void resume(final Suspension suspension, final Exit<?> outcome) {
         if (suspension.arrive != null && outcome.isSuccess() && suspension.registrant != Thread.currentThread()) {
-            while (state == suspension.registering) Thread.onSpinWait();
-        } else if (STATE.compareAndSet(this, suspension.registering, new Ready(outcome, false))) return;
+            while (isRegistering(suspension)) Thread.onSpinWait();
+        } else if (deliverWhileRegistering(suspension, outcome)) return;
         if (STATE.compareAndSet(this, suspension, RUNNING)) proceed(suspension, outcome, suspension.hop, false);
+    }
+
+    private boolean isRegistering(final Suspension suspension) {
+        return state instanceof Suspension.Registering(final var registering) && registering == suspension;
+    }
+
+    private boolean deliverWhileRegistering(final Suspension suspension, final Exit<?> outcome) {
+        final var current = state;
+        return current instanceof Suspension.Registering(final var registering) && registering == suspension
+                && STATE.compareAndSet(this, current, new Ready(outcome, false));
     }
 
     /**
@@ -386,7 +487,7 @@ final class Fiber<T extends @Nullable Object> {
     static void resumeLater(final Consumer<Exit<?>> resume, final Exit<?> outcome) {
         final var suspension = (Suspension) resume;
         final var fiber = suspension.fiber;
-        if (STATE.compareAndSet(fiber, suspension.registering, new Ready(outcome, false))) return;
+        if (fiber.deliverWhileRegistering(suspension, outcome)) return;
         if (STATE.compareAndSet(fiber, suspension, RUNNING)) fiber.proceed(suspension, outcome, true, true);
     }
 
@@ -461,12 +562,13 @@ final class Fiber<T extends @Nullable Object> {
     private void register(final Suspension suspension) {
         if (direct) register();
         suspension.registrant = Thread.currentThread();
-        state = suspension.registering;
+        state = new Suspension.Registering(suspension);
     }
 
     private @Nullable Exit<?> park(final Suspension suspension) {
-        if (STATE.compareAndSet(this, suspension.registering, suspension)) {
-            if (interruptRequested && !interruptDelivered && !suspension.uninterruptible) interrupt0(suspension);
+        final var current = state;
+        if (current instanceof Suspension.Registering && STATE.compareAndSet(this, current, suspension)) {
+            if (interruptReason != null && !interruptDelivered && !suspension.uninterruptible) interrupt0(suspension);
             return null;
         }
         final var ready = (Ready) state;
@@ -502,7 +604,7 @@ final class Fiber<T extends @Nullable Object> {
             return Exit.failure(Cause.defect(t));
         }
         if (runtime.isClosed() && !isProtected()) {
-            interruptRequested = true;
+            if (interruptReason == null) interruptReason = CLOSED;
             interruptDelivered = true;
             return Exit.failure(Cause.interruption(CLOSED));
         }
@@ -557,16 +659,18 @@ final class Fiber<T extends @Nullable Object> {
 
     /**
      * Runs the fiber on this thread until it completes or waits, with its {@link FiberLocal} values.
+     *
+     * @param next the effect to start with, or the {@link Exit} the fiber waited for
      */
-    private void run(@Nullable final Exit<?> resumed) {
+    private void run(final Object next) {
         if (!FiberLocal.isUsed()) {
-            loop(resumed);
+            loop(next);
             return;
         }
         final var previous = FiberLocal.values();
         FiberLocal.enter(locals);
         try {
-            loop(resumed);
+            loop(next);
         } finally {
             FiberLocal.enter(previous);
         }
@@ -616,17 +720,16 @@ final class Fiber<T extends @Nullable Object> {
     }
 
     @SuppressWarnings("unchecked")
-    private void loop(@Nullable final Exit<?> resumed) {
+    private void loop(final Object next) {
         Effect<?> current = null;
         @Nullable Object value = null;
         Cause failure = null;
-        if (resumed == null) {
-            current = start;
-            start = null;
-        } else if (resumed instanceof Exit.Success<?> success) {
+        if (next instanceof final Effect<?> effect) {
+            current = effect;
+        } else if (next instanceof Exit.Success<?> success) {
             value = success.value();
         } else {
-            failure = ((Exit.Failure<?>) resumed).cause();
+            failure = ((Exit.Failure<?>) next).cause();
         }
         while (true) {
             if (current != null) {
@@ -783,26 +886,27 @@ final class Fiber<T extends @Nullable Object> {
         }
     }
 
+    @SuppressWarnings("unchecked")
     private void complete(final Exit<T> outcome) {
         state = DONE;
         if (registered) runtime.unregister(this);
-        final Consumer<? super Exit<T>> first;
-        final List<Consumer<? super Exit<T>>> more;
+        final Object toNotify;
         final boolean report;
         final Cleaner.Cleanable watched;
         synchronized (this) {
             exit = outcome;
-            first = observer;
-            more = moreObservers;
-            observer = null;
-            moreObservers = null;
-            report = !outcome.isSuccess() && !observed && (mode == Mode.FORK || (mode == Mode.HANDLE && abandoned));
+            toNotify = observers;
+            observers = null;
+            report = !outcome.isSuccess() && !observed && (forked || (handled && abandoned));
             if (report) reported = true;
             watched = outcome.isSuccess() ? unwatch() : null;
         }
         if (watched != null) watched.clean();
-        if (first != null) notify(first, outcome);
-        if (more != null) for (final var next : more) notify(next, outcome);
+        if (toNotify instanceof final ArrayList<?> several) {
+            for (final var observer : several) notify((Consumer<? super Exit<T>>) observer, outcome);
+        } else if (toNotify != null) {
+            notify((Consumer<? super Exit<T>>) toNotify, outcome);
+        }
         if (report) report(outcome);
     }
 
@@ -849,8 +953,7 @@ final class Fiber<T extends @Nullable Object> {
     RunningEffect describe(final long now) {
         final var where = context;
         final var current = state;
-        final var suspension = current instanceof Suspension.Registering(final var registering) ? registering
-                : current instanceof final Suspension waiting ? waiting : null;
+        final var suspension = waitingIn(current);
         final String doing;
         if (suspension == null) doing = "running";
         else if (suspension.waitsFor != null) doing = "waiting for " + suspension.waitsFor;
@@ -869,7 +972,6 @@ final class Fiber<T extends @Nullable Object> {
      */
     static final class Suspension implements Consumer<Exit<?>>, Runnable {
         final Fiber<?> fiber;
-        final Registering registering = new Registering(this);
         final @Nullable String waitsFor;
         final @Nullable Context arrive;
         final boolean hop;
@@ -914,6 +1016,13 @@ final class Fiber<T extends @Nullable Object> {
             fiber.resume(this, ARRIVED);
         }
 
+        /**
+         * Runs the continuation in its context after a thread that had taken it could not.
+         */
+        void dispatch(final Context context) {
+            if (!fiber.offer(context, this)) context.dispatch(this, this::reject);
+        }
+
         private void reject(final Throwable error) {
             fiber.resume(this, Exit.failure(Cause.failure(error)));
         }
@@ -925,6 +1034,16 @@ final class Fiber<T extends @Nullable Object> {
          * registering thread is not in that context.
          */
         record Registering(Suspension suspension) {
+        }
+    }
+
+    /**
+     * Resumes a fiber with the outcome of another one as a value, whatever it is.
+     */
+    record ExitFollower(Suspension suspension) implements Consumer<Exit<?>> {
+        @Override
+        public void accept(final Exit<?> outcome) {
+            suspension.accept(Exit.success(outcome));
         }
     }
 

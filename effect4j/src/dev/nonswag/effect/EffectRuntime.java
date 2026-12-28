@@ -114,12 +114,12 @@ public final class EffectRuntime implements AutoCloseable {
 
     private static void finish(final Fiber<?> fiber, final long deadline) throws InterruptedException {
         final var awaiter = new Awaiter();
-        fiber.attach(awaiter);
-        fiber.onDone(awaiter::wake);
+        fiber.onDone(awaiter);
+        fiber.offerQueued();
         try {
             awaiter.await(fiber, deadline);
         } finally {
-            fiber.detach(awaiter);
+            fiber.forget(awaiter);
         }
     }
 
@@ -214,6 +214,10 @@ public final class EffectRuntime implements AutoCloseable {
         if (!closed || fiber.isShielded()) return true;
         fibers.remove(fiber);
         return false;
+    }
+
+    void forEachFiber(final Consumer<Fiber<?>> action) {
+        fibers.forEach(action);
     }
 
     void unregister(final Fiber<?> fiber) {

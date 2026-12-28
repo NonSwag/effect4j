@@ -11,7 +11,7 @@ import java.util.function.Consumer;
  * <p>
  * Must be created by the thread that waits.
  */
-final class Awaiter {
+final class Awaiter implements Consumer<Exit<?>> {
     private final Thread thread = Thread.currentThread();
     private @Nullable Pending first;
     private @Nullable Pending last;
@@ -25,15 +25,18 @@ final class Awaiter {
     /**
      * Hands a continuation to the waiting thread.
      *
-     * @return {@code false} if the thread stopped waiting or is not in the context, in which case the caller dispatches it normally
+     * @param queued whether the context has the continuation already, so that nobody has to run it if the waiting
+     *               thread does not
+     * @return {@code false} if the thread stopped waiting or is not in the context, in which case the caller
+     * dispatches it normally
      */
-    boolean offer(final Context context, final Runnable task, final Consumer<Throwable> rejected) {
+    boolean offer(final Context context, final Fiber.Suspension suspension, final boolean queued) {
         if (context == elsewhere) return false;
         if (Thread.currentThread() == thread && !context.isCurrent()) {
             elsewhere = context;
             return false;
         }
-        final var pending = new Pending(context, task, rejected);
+        final var pending = new Pending(context, suspension, queued);
         synchronized (this) {
             if (!open) return false;
             if (last == null) first = pending;
@@ -45,9 +48,17 @@ final class Awaiter {
     }
 
     /**
-     * Wakes the waiting thread, for example because the fiber completed.
+     * Wakes the waiting thread because the fiber ended.
      */
-    void wake() {
+    @Override
+    public void accept(final Exit<?> outcome) {
+        wake();
+    }
+
+    /**
+     * Wakes the waiting thread.
+     */
+    private void wake() {
         if (Thread.currentThread() != thread) LockSupport.unpark(thread);
     }
 
@@ -67,7 +78,7 @@ final class Awaiter {
                 if (Thread.interrupted()) throw new InterruptedException();
                 final var next = poll();
                 if (next == null) LockSupport.parkNanos(this, remaining);
-                else if (next.context.isCurrent()) next.task.run();
+                else if (next.context.isCurrent()) next.suspension.run();
                 else dispatch(next);
             }
         } finally {
@@ -77,7 +88,7 @@ final class Awaiter {
 
     private void dispatch(final Pending pending) {
         elsewhere = pending.context;
-        pending.context.dispatch(pending.task, pending.rejected);
+        if (!pending.queued) pending.suspension.dispatch(pending.context);
     }
 
     private synchronized @Nullable Pending poll() {
@@ -96,19 +107,21 @@ final class Awaiter {
             open = false;
         }
         Pending next;
-        while ((next = poll()) != null) next.context.dispatch(next.task, next.rejected);
+        while ((next = poll()) != null) {
+            if (!next.queued) next.suspension.dispatch(next.context);
+        }
     }
 
     private static final class Pending {
         private final Context context;
-        private final Runnable task;
-        private final Consumer<Throwable> rejected;
+        private final Fiber.Suspension suspension;
+        private final boolean queued;
         private @Nullable Pending next;
 
-        private Pending(final Context context, final Runnable task, final Consumer<Throwable> rejected) {
+        private Pending(final Context context, final Fiber.Suspension suspension, final boolean queued) {
             this.context = context;
-            this.task = task;
-            this.rejected = rejected;
+            this.suspension = suspension;
+            this.queued = queued;
         }
     }
 }

@@ -43,8 +43,9 @@ final class Cached<T extends @Nullable Object> implements Op.Registrar {
             final var clock = fiber.runtime.clock();
             run.observe(exit -> ended(exit, clock));
         }
-        run.observe(resume::accept);
+        run.observe(resume);
         if (first) run.start();
+        else run.offerQueued();
         return null;
     }
 

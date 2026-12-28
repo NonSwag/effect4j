@@ -1221,7 +1221,7 @@ public abstract class Effect<T extends @Nullable Object> {
         fiber.startDirectly();
         final var exit = fiber.exitNow();
         if (exit == null) return Effects.await(fiber, awaiter, deadline, timeout, true);
-        fiber.detach(awaiter);
+        fiber.detach();
         awaiter.close();
         return exit.getOrThrow();
     }
