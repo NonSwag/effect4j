@@ -1,0 +1,16 @@
+{
+  "$schema": "https://github.com/java-package-manager/jpm/releases/latest/download/project.schema.json",
+  "name": "benchmarks",
+  "description": "Speed and memory of effect4j compared to CompletableFuture",
+  "runtime": {
+    "org.openjdk.jmh:jmh-core": "^1.37",
+    "workspace:effect4j": "*"
+  },
+  "dev": {
+    "org.openjdk.jmh:jmh-generator-annprocess": "^1.37"
+  },
+  "scripts": {
+    "benchmark": "java -cp \"$JPM_JAR:$JPM_CLASSPATH\" org.openjdk.jmh.Main -prof gc",
+    "memory": "java -Xmx4g -cp \"$JPM_JAR:$JPM_CLASSPATH\" dev.nonswag.effect.benchmarks.Memory"
+  }
+}

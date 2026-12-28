@@ -1,0 +1,936 @@
+package dev.nonswag.effect;
+
+import org.jspecify.annotations.Nullable;
+
+import java.lang.ref.Cleaner;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+import java.util.function.Consumer;
+
+/**
+ * One run of an effect: interprets the operations of {@link Op} with an explicit stack, so chains of any length run
+ * without growing the thread's stack, and hops between {@link Context contexts}.
+ * <p>
+ * Exactly one thread owns a running fiber. Ownership moves between threads only through compare-and-set on
+ * {@link #state}: a fiber that waits is parked in a {@link Suspension}, and whoever resumes it first (the callback,
+ * the context's task, or an interruption) takes it over; everyone later is ignored.
+ *
+ * @param <T> the type of the value
+ */
+final class Fiber<T extends @Nullable Object> {
+    private static final Object CREATED = new Object();
+    private static final Object RUNNING = new Object();
+    private static final Object DONE = new Object();
+    private static final Object RESTORE = new Object();
+    private static final Object MASK = new Object();
+    private static final String CLOSED = "The effect runtime is closed";
+    private static final Exit<@Nullable Void> ARRIVED = Exit.success(null);
+    private static final @Nullable Object[] EMPTY = {};
+    @SuppressWarnings("rawtypes")
+    private static final AtomicReferenceFieldUpdater<Fiber, Object> STATE =
+            AtomicReferenceFieldUpdater.newUpdater(Fiber.class, Object.class, "state");
+
+    /**
+     * Who looks at the outcome of a fiber, which decides whether an unobserved failure is reported.
+     */
+    enum Mode {
+        /**
+         * Fire and forget: a failure is reported unless an observer is registered by then.
+         */
+        FORK,
+        /**
+         * Started for a {@link Handle}: a failure is reported once the handle is unreachable without being observed.
+         */
+        HANDLE,
+        /**
+         * Started by another fiber or an await, which always observes it.
+         */
+        CHILD
+    }
+
+    final EffectRuntime runtime;
+    private final Mode mode;
+    private volatile Object state = CREATED;
+    private @Nullable Object[] stack = EMPTY;
+    private int depth;
+
+    private @Nullable Effect<T> start;
+    private @Nullable Context context;
+    private int uninterruptibleDepth;
+    private volatile boolean uninterruptible;
+    private final boolean shielded;
+    private boolean interruptDelivered;
+    private boolean stepInterrupted;
+    private volatile boolean interruptRequested;
+    private volatile String interruptReason = "interrupted";
+    volatile @Nullable Awaiter awaiter;
+    private final @Nullable Fiber<?> parent;
+    private @Nullable Thread interruptibleThread;
+    private @Nullable String name;
+    private @Nullable String failedName;
+    private long registeredAt;
+    FiberLocal.@Nullable Values locals;
+
+    private @Nullable Exit<T> exit;
+    private @Nullable Consumer<? super Exit<T>> observer;
+    private @Nullable List<Consumer<? super Exit<T>>> moreObservers;
+    private boolean registered;
+    private boolean direct;
+    private boolean observed;
+    private boolean abandoned;
+    private boolean reported;
+    private Cleaner.@Nullable Cleanable watch;
+
+    Fiber(final Effect<T> start, final EffectRuntime runtime, final Mode mode, @Nullable final Context context, @Nullable final Awaiter awaiter) {
+        this(start, runtime, mode, context, awaiter, null);
+    }
+
+    private Fiber(
+            final Effect<T> start, final EffectRuntime runtime, final Mode mode, @Nullable final Context context,
+            @Nullable final Awaiter awaiter, @Nullable final Fiber<?> parent
+    ) {
+        this.parent = parent;
+        this.shielded = parent != null && parent.isProtected();
+        this.start = Objects.requireNonNull(start, "start");
+        this.runtime = runtime;
+        this.mode = mode;
+        this.context = context;
+        this.awaiter = awaiter;
+        this.name = parent != null ? parent.name : null;
+        this.locals = parent != null ? parent.locals : FiberLocal.values();
+    }
+
+    /**
+     * Creates a fiber that starts in the context the calling thread is in, if the runtime knows it.
+     */
+    static <T extends @Nullable Object> Fiber<T> root(final Effect<T> effect, final EffectRuntime runtime, final Mode mode, @Nullable final Awaiter awaiter) {
+        return new Fiber<>(effect, runtime, mode, runtime.contextOfCurrentThread(), awaiter);
+    }
+
+    /**
+     * Creates a fiber that runs part of this fiber's work and continues where this fiber currently is.
+     */
+    <S extends @Nullable Object> Fiber<S> child(final Effect<S> effect) {
+        return new Fiber<>(effect, runtime, Mode.CHILD, context, awaiter, this);
+    }
+
+    /**
+     * Makes an effect start in the context this fiber is in, for children started by another thread.
+     */
+    <S extends @Nullable Object> Effect<S> returning(final Effect<S> effect) {
+        final var here = context;
+        return Op.flatMap(here != null ? new Op.Shift(here) : Op.Shift.ASYNC, ignored -> effect);
+    }
+
+    /**
+     * Returns whether the fiber belongs to an uninterruptible region of a parent. Closing the runtime does not
+     * interrupt it, but the parent still can, for example when a timeout inside the region ends.
+     */
+    boolean isShielded() {
+        return shielded;
+    }
+
+    /**
+     * Returns whether the fiber has to continue although the runtime is closed.
+     */
+    boolean isProtected() {
+        return shielded || uninterruptible;
+    }
+
+    /**
+     * Runs the fiber on the calling thread until it completes or first waits.
+     */
+    void start() {
+        if (!STATE.compareAndSet(this, CREATED, RUNNING)) throw new IllegalStateException("Fiber already started");
+        registeredAt = runtime.clock().nanoTime();
+        registered = runtime.register(this);
+        if (registered) run(null);
+        else reject();
+    }
+
+    /**
+     * Runs the fiber like {@link #start()} for a caller that waits for it. The runtime only gets to know the fiber once
+     * it waits for something or must not be interrupted, and only then looks up the current context, because most awaited effects do neither and end right here.
+     */
+    void startDirectly() {
+        if (!STATE.compareAndSet(this, CREATED, RUNNING)) throw new IllegalStateException("Fiber already started");
+        direct = !runtime.isClosed();
+        if (direct) run(null);
+        else reject();
+    }
+
+    private void reject() {
+        interruptDelivered = true;
+        complete(Exit.failure(Cause.interruption(CLOSED)));
+    }
+
+    /**
+     * Makes a fiber that was {@link #startDirectly() started directly} known to the runtime.
+     */
+    private void register() {
+        direct = false;
+        if (context == null) context = runtime.contextOfCurrentThread();
+        registeredAt = runtime.clock().nanoTime();
+        registered = runtime.register(this);
+        if (!registered) interruptByClosing();
+    }
+
+    private void interruptByClosing() {
+        direct = false;
+        interruptReason = CLOSED;
+        interruptRequested = true;
+    }
+
+    /**
+     * Returns whether the fiber has to stop before its next step.
+     */
+    private boolean isInterrupted() {
+        if (direct && runtime.isClosed()) interruptByClosing();
+        return interruptRequested && !interruptDelivered && !uninterruptible;
+    }
+
+    /**
+     * Returns the outcome if the fiber is done, without observing it.
+     */
+    @Nullable
+    Exit<T> exitNow() {
+        synchronized (this) {
+            return exit;
+        }
+    }
+
+    /**
+     * Registers a callback for the outcome, which counts as observing it. Runs the callback at once if the fiber
+     * is already done.
+     */
+    void observe(final Consumer<? super Exit<T>> observer) {
+        final Exit<T> done;
+        final Cleaner.Cleanable watched;
+        synchronized (this) {
+            observed = true;
+            watched = unwatch();
+            done = exit;
+            if (done == null) addObserver(observer);
+        }
+        if (watched != null) watched.clean();
+        if (done != null) notify(observer, done);
+    }
+
+    /**
+     * Registers a callback for the end of the fiber, which does not count as observing the outcome.
+     */
+    void onDone(final Runnable callback) {
+        synchronized (this) {
+            if (exit == null) {
+                addObserver(ignored -> callback.run());
+                return;
+            }
+        }
+        callback.run();
+    }
+
+    private void addObserver(final Consumer<? super Exit<T>> observer) {
+        if (this.observer == null) {
+            this.observer = observer;
+            return;
+        }
+        if (moreObservers == null) moreObservers = new ArrayList<>(2);
+        moreObservers.add(observer);
+    }
+
+    /**
+     * Marks the outcome as observed without registering a callback, for example by cancelling.
+     */
+    void markObserved() {
+        final Cleaner.Cleanable watched;
+        synchronized (this) {
+            observed = true;
+            watched = unwatch();
+        }
+        if (watched != null) watched.clean();
+    }
+
+    /**
+     * Returns whether the fiber may still have a failure nobody looked at, or already has one.
+     */
+    boolean canFailUnobserved() {
+        synchronized (this) {
+            return !observed && (exit == null || !exit.isSuccess());
+        }
+    }
+
+    /**
+     * Keeps what notices that the {@link Handle} became unreachable, to end it as soon as it is not needed anymore.
+     */
+    void watch(final Cleaner.Cleanable cleanable) {
+        synchronized (this) {
+            if (exit == null || !exit.isSuccess()) {
+                watch = cleanable;
+                return;
+            }
+        }
+        cleanable.clean();
+    }
+
+    private Cleaner.@Nullable Cleanable unwatch() {
+        final var watched = watch;
+        watch = null;
+        return watched;
+    }
+
+    /**
+     * Lets an awaiting thread receive this fiber's continuations, unless another thread already does.
+     */
+    void attach(final Awaiter waiting) {
+        synchronized (this) {
+            if (awaiter == null) awaiter = waiting;
+        }
+    }
+
+    /**
+     * Hands a continuation to the thread waiting for this fiber, or else for the closest parent that is awaited, so
+     * that an await that started after a child was created still receives the child's continuations.
+     *
+     * @return {@code false} if no thread takes it, in which case the caller dispatches it normally
+     */
+    private boolean offer(final Context target, final Suspension suspension) {
+        for (Fiber<?> fiber = this; fiber != null; fiber = fiber.parent) {
+            final var waiting = fiber.awaiter;
+            if (waiting != null && waiting.offer(target, suspension, suspension::reject)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Stops handing continuations to an awaiting thread that stopped waiting.
+     */
+    void detach(final Awaiter waiting) {
+        synchronized (this) {
+            if (awaiter == waiting) awaiter = null;
+        }
+    }
+
+    /**
+     * Called when the {@link Handle} of this fiber became unreachable.
+     */
+    void abandon() {
+        final Exit<T> done;
+        synchronized (this) {
+            abandoned = true;
+            if (exit == null || observed || reported || exit.isSuccess()) return;
+            reported = true;
+            done = exit;
+        }
+        report(done);
+    }
+
+    /**
+     * Asks the fiber to stop. It stops before its next step, or at once if it is waiting; finalizers still run.
+     */
+    void interrupt(final String reason) {
+        if (interruptRequested) return;
+        interruptReason = reason;
+        interruptRequested = true;
+        while (true) {
+            final var current = state;
+            if (current instanceof Suspension.Registering registering) {
+                if (registering.suspension().uninterruptible) return;
+                if (STATE.compareAndSet(this, current, new Ready(interruption(), true))) return;
+            } else if (current instanceof Suspension suspension) {
+                if (suspension.uninterruptible) return;
+                if (STATE.compareAndSet(this, current, RUNNING)) {
+                    cancel(suspension);
+                    interruptDelivered = true;
+                    proceed(suspension, interruption(), true, false);
+                    return;
+                }
+            } else {
+                interruptThread();
+                return;
+            }
+        }
+    }
+
+    private Exit<?> interruption() {
+        return Exit.failure(Cause.interruption(interruptReason));
+    }
+
+    private void cancel(final Suspension suspension) {
+        final var canceler = suspension.canceler;
+        if (canceler == null) return;
+        try {
+            canceler.run();
+        } catch (final Throwable t) {
+            runtime.report(Cause.defect(t), name);
+        }
+    }
+
+    /**
+     * Delivers the outcome a suspension waited for. Only the first delivery for a suspension counts.
+     */
+    void resume(final Suspension suspension, final Exit<?> outcome) {
+        if (suspension.arrive != null && outcome.isSuccess() && suspension.registrant != Thread.currentThread()) {
+            while (state == suspension.registering) Thread.onSpinWait();
+        } else if (STATE.compareAndSet(this, suspension.registering, new Ready(outcome, false))) return;
+        if (STATE.compareAndSet(this, suspension, RUNNING)) proceed(suspension, outcome, suspension.hop, false);
+    }
+
+    /**
+     * Delivers an outcome like {@link #resume}, but never continues the fiber on the calling thread before this
+     * returns, for waking many fibers in a row.
+     */
+    static void resumeLater(final Consumer<Exit<?>> resume, final Exit<?> outcome) {
+        final var suspension = (Suspension) resume;
+        final var fiber = suspension.fiber;
+        if (STATE.compareAndSet(fiber, suspension.registering, new Ready(outcome, false))) return;
+        if (STATE.compareAndSet(fiber, suspension, RUNNING)) fiber.proceed(suspension, outcome, true, true);
+    }
+
+    /**
+     * Continues a fiber this thread has just taken over, first hopping back to the fiber's context if needed.
+     */
+    private void proceed(final Suspension suspension, final Exit<?> outcome, final boolean hop, final boolean later) {
+        final var arrived = outcome.isSuccess() && suspension.arrive != null;
+        final var input = accept(suspension, outcome);
+        if (hop && !arrived) {
+            final var target = context != null ? context : runtime.async();
+            if (!runtime.isClosed() && (later || !target.isCurrent())) {
+                final var next = new Suspension(this, null, target, false, input, uninterruptible);
+                final var ready = hop(next, target);
+                if (ready == null) return;
+                Timer.leave(() -> run(ready));
+                return;
+            }
+        }
+        if (later) Thread.startVirtualThread(() -> run(input));
+        else if (Timer.isCurrent()) Timer.leave(() -> run(input));
+        else run(input);
+    }
+
+    /**
+     * Turns what a suspension received into the input of the run loop, and moves the fiber into the context it
+     * arrived in.
+     */
+    private Exit<?> accept(final Suspension suspension, final Exit<?> outcome) {
+        if (outcome.isSuccess()) {
+            if (suspension.arrive != null) context = suspension.arrive;
+            return suspension.carry != null ? suspension.carry : outcome;
+        }
+        if (suspension.carry != null && !suspension.carry.isSuccess()) return suspension.carry;
+        return outcome;
+    }
+
+    /**
+     * Parks the fiber while a registrar starts the work it waits for.
+     *
+     * @return the outcome if it was delivered while registering, so the caller continues on this thread;
+     * {@code null} if the fiber is parked and this thread must let go of it
+     */
+    private @Nullable Exit<?> suspend(final Suspension suspension, final Op.Registrar registrar) {
+        register(suspension);
+        try {
+            suspension.canceler = registrar.register(this, suspension);
+        } catch (final Throwable t) {
+            resume(suspension, Exit.failure(Cause.defect(t)));
+        }
+        return park(suspension);
+    }
+
+    /**
+     * Parks the fiber until a context runs its continuation, letting a thread awaiting this fiber run it when that
+     * thread is in the context itself.
+     *
+     * @return like {@link #suspend}
+     */
+    private @Nullable Exit<?> hop(final Suspension suspension, final Context target) {
+        register(suspension);
+        try {
+            if (runtime.isClosed() && target == runtime.async())
+                EffectRuntime.dispatchAfterClose(suspension, suspension::reject);
+            else if (!offer(target, suspension)) target.dispatch(suspension, suspension::reject);
+        } catch (final Throwable t) {
+            resume(suspension, Exit.failure(Cause.defect(t)));
+        }
+        return park(suspension);
+    }
+
+    private void register(final Suspension suspension) {
+        if (direct) register();
+        suspension.registrant = Thread.currentThread();
+        state = suspension.registering;
+    }
+
+    private @Nullable Exit<?> park(final Suspension suspension) {
+        if (STATE.compareAndSet(this, suspension.registering, suspension)) {
+            if (interruptRequested && !interruptDelivered && !suspension.uninterruptible) interrupt0(suspension);
+            return null;
+        }
+        final var ready = (Ready) state;
+        state = RUNNING;
+        if (ready.interrupted) {
+            cancel(suspension);
+            interruptDelivered = true;
+        }
+        return accept(suspension, ready.outcome);
+    }
+
+    private void interrupt0(final Suspension suspension) {
+        if (STATE.compareAndSet(this, suspension, RUNNING)) {
+            cancel(suspension);
+            interruptDelivered = true;
+            proceed(suspension, interruption(), true, false);
+        }
+    }
+
+    /**
+     * Moves the fiber to a context if needed.
+     *
+     * @param value what the fiber continues with there
+     * @return like {@link #suspend}
+     */
+    private @Nullable Exit<?> shift(final Op.Shift shift, final Exit<?> value) {
+        final Context target;
+        final boolean arrived;
+        try {
+            target = shift == Op.Shift.YIELD && context != null ? context : shift.resolve(runtime);
+            arrived = shift == Op.Shift.YIELD ? runtime.isClosed() : target.isCurrent();
+        } catch (final Throwable t) {
+            return Exit.failure(Cause.defect(t));
+        }
+        if (runtime.isClosed() && !isProtected()) {
+            interruptRequested = true;
+            interruptDelivered = true;
+            return Exit.failure(Cause.interruption(CLOSED));
+        }
+        if (!arrived) return hop(new Suspension(this, null, target, true, value, uninterruptible), target);
+        context = target;
+        return value;
+    }
+
+    /**
+     * Interrupts the thread if the current step allows it.
+     */
+    private void interruptThread() {
+        synchronized (this) {
+            if (interruptibleThread == null) return;
+            stepInterrupted = true;
+            interruptibleThread.interrupt();
+        }
+    }
+
+    /**
+     * Runs a step whose thread is interrupted together with the fiber.
+     */
+    private Exit<?> block(final Op.Blocking<?> blocking) {
+        if (direct) register();
+        synchronized (this) {
+            if (isInterrupted()) return delivered(null);
+            if (!uninterruptible) interruptibleThread = Thread.currentThread();
+        }
+        Exit<?> result;
+        Throwable thrown = null;
+        try {
+            result = Exit.success(blocking.callable.call());
+        } catch (final Throwable t) {
+            thrown = t;
+            result = Exit.failure(Cause.of(t));
+        }
+        synchronized (this) {
+            interruptibleThread = null;
+            if (!stepInterrupted) return result;
+            stepInterrupted = false;
+            Thread.interrupted();
+        }
+        return thrown instanceof Exception ? delivered(thrown) : result;
+    }
+
+    private Exit<?> delivered(@Nullable final Throwable thrown) {
+        interruptDelivered = true;
+        final var cause = Cause.interruption(interruptReason);
+        if (thrown != null) cause.error().addSuppressed(thrown);
+        return Exit.failure(cause);
+    }
+
+    /**
+     * Runs the fiber on this thread until it completes or waits, with its {@link FiberLocal} values.
+     */
+    private void run(@Nullable final Exit<?> resumed) {
+        if (!FiberLocal.isUsed()) {
+            loop(resumed);
+            return;
+        }
+        final var previous = FiberLocal.values();
+        FiberLocal.enter(locals);
+        try {
+            loop(resumed);
+        } finally {
+            FiberLocal.enter(previous);
+        }
+    }
+
+    private void push(final Object frame) {
+        if (depth == stack.length) stack = Arrays.copyOf(stack, Math.max(4, depth * 2));
+        stack[depth++] = frame;
+    }
+
+    private @Nullable Object pop() {
+        if (depth == 0) return null;
+        final var frame = stack[--depth];
+        stack[depth] = null;
+        return frame;
+    }
+
+    private boolean handles(final Op.Fold<?> fold, final Cause cause) {
+        return switch (fold.catches) {
+            case EVERYTHING -> true;
+            case CAUSES -> uninterruptible || cause.kind() != Cause.Kind.INTERRUPTION;
+            case RECOVERABLE -> !cause.isFatal() && (uninterruptible || cause.kind() != Cause.Kind.INTERRUPTION);
+        };
+    }
+
+    /**
+     * Undoes what a region changed once the fiber leaves it.
+     *
+     * @return {@code false} if the frame does not belong to a region
+     */
+    private boolean leave(final Object frame, final boolean failed) {
+        if (frame == RESTORE) {
+            uninterruptible = --uninterruptibleDepth > 0;
+        } else if (frame == MASK) {
+            uninterruptibleDepth++;
+            uninterruptible = true;
+        } else if (frame instanceof PreviousName(final var previous)) {
+            if (failed && failedName == null) failedName = name;
+            name = previous;
+        } else if (frame instanceof PreviousLocals(final var previous)) {
+            locals = previous;
+            FiberLocal.enter(previous);
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void loop(@Nullable final Exit<?> resumed) {
+        Effect<?> current = null;
+        @Nullable Object value = null;
+        Cause failure = null;
+        if (resumed == null) {
+            current = start;
+            start = null;
+        } else if (resumed instanceof Exit.Success<?> success) {
+            value = success.value();
+        } else {
+            failure = ((Exit.Failure<?>) resumed).cause();
+        }
+        while (true) {
+            if (current != null) {
+                if (!(current instanceof Op.Uninterruptible<?>) && isInterrupted()) {
+                    interruptDelivered = true;
+                    current = null;
+                    value = null;
+                    failure = Cause.interruption(interruptReason);
+                    continue;
+                }
+                if (current instanceof Op.Succeed<?> succeed) {
+                    value = succeed.value;
+                    failure = null;
+                    current = null;
+                } else if (current instanceof Op.FlatMap<?> flatMap) {
+                    push(flatMap);
+                    current = flatMap.source;
+                } else if (current instanceof Op.Map<?> map) {
+                    push(map);
+                    current = map.source;
+                } else if (current instanceof Op.Then<?> then) {
+                    push(then);
+                    current = then.first;
+                } else if (current instanceof Op.ShiftAfter<?> after) {
+                    push(after);
+                    current = after.source;
+                } else if (current instanceof Op.Call<?> call) {
+                    current = null;
+                    try {
+                        value = call.callable.call();
+                        failure = null;
+                    } catch (final Throwable t) {
+                        value = null;
+                        failure = Cause.of(t);
+                        Origin.attach(t, call.origin());
+                    }
+                } else if (current instanceof Op.Fold<?> fold) {
+                    push(fold);
+                    current = fold.source;
+                } else if (current instanceof Op.Fail<?> fail) {
+                    value = null;
+                    failure = fail.cause;
+                    current = null;
+                } else if (current instanceof Op.Shift shift) {
+                    current = null;
+                    final var ready = shift(shift, ARRIVED);
+                    if (ready == null) return;
+                    value = null;
+                    failure = ready instanceof Exit.Failure<?> failed ? failed.cause() : null;
+                } else if (current instanceof Op.Async<?> async) {
+                    current = null;
+                    final var suspension = new Suspension(this, async.waitsFor, null, true, null, uninterruptible);
+                    final var ready = suspend(suspension, async.registrar);
+                    if (ready == null) return;
+                    if (ready instanceof Exit.Success<?> success) {
+                        value = success.value();
+                        failure = null;
+                    } else {
+                        value = null;
+                        failure = ((Exit.Failure<?>) ready).cause();
+                    }
+                } else if (current instanceof Op.Uninterruptible<?> region) {
+                    if (direct) register();
+                    uninterruptibleDepth++;
+                    uninterruptible = true;
+                    push(RESTORE);
+                    current = region.source;
+                } else if (current instanceof Op.Unmasked<?> region) {
+                    uninterruptible = --uninterruptibleDepth > 0;
+                    push(MASK);
+                    current = region.source;
+                } else if (current instanceof Op.Inspect<?> inspect) {
+                    value = null;
+                    failure = null;
+                    current = null;
+                    try {
+                        current = Objects.requireNonNull(inspect.next.apply(this), "The supplier returned null instead of an effect");
+                    } catch (final Throwable t) {
+                        failure = Cause.of(t);
+                    }
+                } else if (current instanceof Op.Blocking<?> blocking) {
+                    current = null;
+                    final var result = block(blocking);
+                    value = result instanceof Exit.Success<?> success ? success.value() : null;
+                    failure = result instanceof Exit.Failure<?> failed ? failed.cause() : null;
+                } else if (current instanceof Op.Named<?> named) {
+                    push(new PreviousName(name));
+                    name = named.name;
+                    current = named.source;
+                } else if (current instanceof Op.WithLocal<?> local) {
+                    push(new PreviousLocals(locals));
+                    locals = new FiberLocal.Values(local.key, local.value, locals);
+                    FiberLocal.enter(locals);
+                    current = local.source;
+                } else {
+                    failure = Cause.defect(new IllegalStateException("Unknown effect " + current.getClass().getName()));
+                    current = null;
+                }
+            } else {
+                final var frame = pop();
+                if (frame == null) {
+                    complete(failure == null ? Exit.success((T) value) : Exit.failure(failure));
+                    return;
+                }
+                if (leave(frame, failure != null)) continue;
+                if (failure == null && isInterrupted()) {
+                    interruptDelivered = true;
+                    value = null;
+                    failure = Cause.interruption(interruptReason);
+                }
+                if (failure == null) {
+                    if (frame instanceof Op.Map<?> map) {
+                        try {
+                            value = map.mapper.apply(value);
+                        } catch (final Throwable t) {
+                            value = null;
+                            failure = Cause.of(t);
+                            Origin.attach(t, map.origin());
+                        }
+                    } else if (frame instanceof Op.Then<?> then) {
+                        current = then.second;
+                    } else if (frame instanceof Op.FlatMap<?> flatMap) {
+                        try {
+                            current = Objects.requireNonNull(flatMap.next.apply(value), "A step returned null instead of an effect");
+                        } catch (final Throwable t) {
+                            value = null;
+                            failure = Cause.of(t);
+                            Origin.attach(t, flatMap.origin());
+                        }
+                    } else if (frame instanceof Op.ShiftAfter<?> after) {
+                        final var ready = shift(after.shift, Exit.success(value));
+                        if (ready == null) return;
+                        value = ready instanceof Exit.Success<?> success ? success.value() : null;
+                        failure = ready instanceof Exit.Failure<?> failed ? failed.cause() : null;
+                    } else if (((Op.Fold<?>) frame).success != null) {
+                        try {
+                            current = Objects.requireNonNull(((Op.Fold<?>) frame).success.apply(value), "A step returned null instead of an effect");
+                        } catch (final Throwable t) {
+                            value = null;
+                            failure = Cause.of(t);
+                        }
+                    }
+                } else if (frame instanceof final Op.Fold<?> fold && handles(fold, failure)) {
+                    final var cause = failure;
+                    failure = null;
+                    failedName = null;
+                    try {
+                        current = Objects.requireNonNull(fold.failure.apply(cause), "A handler returned null instead of an effect");
+                    } catch (final Throwable t) {
+                        failure = Cause.of(t);
+                    }
+                }
+            }
+        }
+    }
+
+    private void complete(final Exit<T> outcome) {
+        state = DONE;
+        if (registered) runtime.unregister(this);
+        final Consumer<? super Exit<T>> first;
+        final List<Consumer<? super Exit<T>>> more;
+        final boolean report;
+        final Cleaner.Cleanable watched;
+        synchronized (this) {
+            exit = outcome;
+            first = observer;
+            more = moreObservers;
+            observer = null;
+            moreObservers = null;
+            report = !outcome.isSuccess() && !observed && (mode == Mode.FORK || (mode == Mode.HANDLE && abandoned));
+            if (report) reported = true;
+            watched = outcome.isSuccess() ? unwatch() : null;
+        }
+        if (watched != null) watched.clean();
+        if (first != null) notify(first, outcome);
+        if (more != null) for (final var next : more) notify(next, outcome);
+        if (report) report(outcome);
+    }
+
+    private void notify(final Consumer<? super Exit<T>> observer, final Exit<T> outcome) {
+        try {
+            observer.accept(outcome);
+        } catch (final Throwable t) {
+            runtime.report(Cause.defect(t), name);
+        }
+    }
+
+    private void report(final Exit<T> outcome) {
+        if (outcome instanceof Exit.Failure<T>(
+                final var cause
+        )) runtime.report(cause, failedName != null ? failedName : name);
+    }
+
+    /**
+     * Reports how this fiber ended although nobody waits for it anymore, because a sibling or a timeout already decided
+     * the result. That it was interrupted is expected and not reported.
+     */
+    void reportLate(final Exit<T> outcome) {
+        if (outcome instanceof Exit.Failure<T>(
+                final var cause
+        ) && cause.kind() != Cause.Kind.INTERRUPTION) report(outcome);
+    }
+
+    @Nullable
+    String name() {
+        return name;
+    }
+
+    /**
+     * Returns whether this fiber is another one or started it, directly or not.
+     */
+    boolean isAncestorOf(final Fiber<?> other) {
+        for (Fiber<?> fiber = other; fiber != null; fiber = fiber.parent) if (fiber == this) return true;
+        return false;
+    }
+
+    /**
+     * Describes what the fiber is doing; called by other threads, so it may be slightly outdated.
+     */
+    RunningEffect describe(final long now) {
+        final var where = context;
+        final var current = state;
+        final var suspension = current instanceof Suspension.Registering(final var registering) ? registering
+                : current instanceof final Suspension waiting ? waiting : null;
+        final String doing;
+        if (suspension == null) doing = "running";
+        else if (suspension.waitsFor != null) doing = "waiting for " + suspension.waitsFor;
+        else doing = "waiting for the context " + (suspension.arrive != null ? suspension.arrive.name() : "");
+        return new RunningEffect(name, where != null ? where.name() : null, Duration.ofNanos(Math.max(0, now - registeredAt)), doing);
+    }
+
+    private record PreviousName(@Nullable String name) {
+    }
+
+    private record PreviousLocals(FiberLocal.@Nullable Values values) {
+    }
+
+    /**
+     * A place where a fiber waits: for a context to run its continuation, or for an asynchronous callback.
+     */
+    static final class Suspension implements Consumer<Exit<?>>, Runnable {
+        final Fiber<?> fiber;
+        final Registering registering = new Registering(this);
+        final @Nullable String waitsFor;
+        final @Nullable Context arrive;
+        final boolean hop;
+        final @Nullable Exit<?> carry;
+        final boolean uninterruptible;
+        volatile @Nullable Runnable canceler;
+        volatile @Nullable Thread registrant;
+
+        /**
+         * @param fiber           the fiber that waits
+         * @param waitsFor        what the fiber waits for if it is not a context, for {@link #describe}
+         * @param arrive          the context the fiber is in once a successful outcome arrives, or {@code null}
+         * @param hop             whether to hop back to the fiber's context when resumed from another thread
+         * @param carry           the input to continue with on arrival, replacing the outcome, or {@code null}
+         * @param uninterruptible whether an interruption must not resume this suspension
+         */
+        Suspension(
+                final Fiber<?> fiber, @Nullable final String waitsFor, @Nullable final Context arrive, final boolean hop,
+                @Nullable final Exit<?> carry, final boolean uninterruptible
+        ) {
+            this.fiber = fiber;
+            this.waitsFor = waitsFor;
+            this.arrive = arrive;
+            this.hop = hop;
+            this.carry = carry;
+            this.uninterruptible = uninterruptible;
+        }
+
+        /**
+         * Delivers the outcome.
+         */
+        @Override
+        public void accept(final Exit<?> outcome) {
+            fiber.resume(this, outcome);
+        }
+
+        /**
+         * Arrives in the context.
+         */
+        @Override
+        public void run() {
+            fiber.resume(this, ARRIVED);
+        }
+
+        private void reject(final Throwable error) {
+            fiber.resume(this, Exit.failure(Cause.failure(error)));
+        }
+
+        /**
+         * The state of a fiber while its suspension is being registered; an outcome delivered now is handed to the
+         * registering thread instead of being run by the deliverer. Arriving in another context is the exception: the
+         * thread that arrived waits for the registration to end and continues the fiber itself, because the
+         * registering thread is not in that context.
+         */
+        record Registering(Suspension suspension) {
+        }
+    }
+
+    /**
+     * An outcome delivered while its suspension was being registered.
+     */
+    private record Ready(Exit<?> outcome, boolean interrupted) {
+    }
+}

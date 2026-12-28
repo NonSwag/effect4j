@@ -2,7 +2,7 @@
 
 `Effect<T>` describes work that produces a `T` or fails. It replaces `CompletableFuture`: it handles errors in one place, says on which thread each step runs, and reports failures nobody looks at. It needs Java 21 and has no runtime dependencies. The design and its trade-offs are in [ADR 1](docs/adr/0001-effects.md), what is missing in the [roadmap](ROADMAP.md).
 
-It is not published yet. The coordinates will be `dev.nonswag:effect4j`, the package and module are `dev.nonswag.effect`. For Minecraft servers there is [`effect-paper`](https://github.com/TheNextLvl-net/service-io), a separate module.
+It is not published yet. The coordinates will be `dev.nonswag:effect4j`, the package and module are `dev.nonswag.effect`; `dev.nonswag:effect4j-test` helps to test code that uses it. For Minecraft servers there is [`effect-paper`](https://github.com/TheNextLvl-net/service-io), a separate module.
 
 ## Three things to know
 
@@ -68,17 +68,23 @@ Effect.async(() -> http.fetch(url))
         .tapError(e -> logger.warn("Could not refresh", e))
 ```
 
-Checked exceptions thrown inside `Effect.of`, `sync` and `async` are failures; unchecked ones are defects (bugs). Both can be recovered; interruptions cannot.
+Checked exceptions thrown inside `Effect.of`, `sync` and `async` are failures; unchecked ones are defects (bugs). Both can be recovered; interruptions cannot. `recover`, `catchAll`, `orElse` and `retry` leave out of memory and stack overflow errors alone; `catchCause` handles those too and tells failures, defects and timeouts apart.
+
+A `Schedule` describes longer retries:
+
+```java
+Effect.async(() -> http.fetch(url))
+        .retry(Schedule.exponential(Duration.ofMillis(100)).maxDelay(Duration.ofSeconds(10)).jittered().times(8),
+                cause -> cause.kind() == Cause.Kind.FAILURE)
+```
 
 **Clean up no matter what.**
 
 ```java
-Effect.async(() -> openConnection())
-        .flatMap(connection -> Effect.async(() -> connection.query(sql))
-                .ensuring(connection::close))
+Effect.using(Effect.async(() -> openConnection()), connection -> Effect.async(() -> connection.query(sql)))
 ```
 
-If the effect is interrupted while `openConnection` runs, the connection is not closed yet, see the [roadmap](ROADMAP.md).
+`using` closes any `AutoCloseable`, `acquireUseRelease` takes the release as an effect, and `scoped` owns several resources. They also release what was acquired while the effect was interrupted or timed out. `effect.ensuring(action)` runs an action after an effect without a resource.
 
 **Block at a legacy boundary.** Synchronous APIs cannot return an effect:
 
@@ -129,9 +135,40 @@ locks.run(uuid, Effect.async(() -> load(uuid)).thenAsync(points -> save(uuid, po
 **Run things in parallel.**
 
 ```java
-Effect.all(Effect.async(() -> loadA()), Effect.async(() -> loadB()))
-        .thenSync(results -> apply(results.get(0), results.get(1)))
+Effect.zip(Effect.async(() -> loadA()), Effect.async(() -> loadB()), Effect.async(() -> loadC()), Result::new)
+Effect.forEach(ids, 8, id -> Effect.async(() -> download(id))) // at most 8 at the same time
+Effect.race(primary, secondary)                                // the first outcome, interrupts the other
+Effect.firstSuccessOf(mirrorA, mirrorB)                        // the first value
+Effect.allExits(jobs)                                          // every outcome, also failures
 ```
+
+A `Semaphore` limits effects that have nothing else to do with each other, such as those that use the same database.
+
+**Share a value.**
+
+```java
+private final Effect<Config> config = Effect.async(() -> loadConfig()).cached(Duration.ofMinutes(5));
+```
+
+Everyone who needs it meanwhile waits for the same run. `Deferred<T>` is a value that is set from the outside.
+
+**Stop a call that blocks.** A step that started normally finishes. `interruptible` interrupts its thread:
+
+```java
+Effect.interruptible(() -> queue.take()).timeout(Duration.ofSeconds(10))
+```
+
+**Take a value along.** A `FiberLocal` follows an effect across threads, where a `ThreadLocal` stays behind:
+
+```java
+REQUEST.with(id, handleRequest()) // steps read REQUEST.current()
+```
+
+## Finding problems
+
+- `effect.named("load profile")` puts a name into timeouts, reports and `EffectRuntime.effects()`.
+- `EffectRuntime.current().effects()` lists what is running, where, for how long and what it waits for.
+- `-Deffect4j.trace=true` attaches the place where a failed step was built to its exception. It makes building effects slow.
 
 ## Running
 
@@ -156,17 +193,31 @@ var runtime = EffectRuntime.builder()
 runtime.close(); // pending effects fail with an interruption
 ```
 
-Tests install their own runtime with fake contexts:
+The runtime does not have to be installed: `effect.runAsync(runtime)`, `fork(runtime)`, `await(runtime, limit)` and `toFuture(runtime)` run an effect on any runtime.
+
+## Testing
+
+`effect4j-test` has a runtime whose clock only moves when the test says so:
 
 ```java
-var runtime = EffectRuntime.builder()
-        .sync(Context.of("sync", Executors.newSingleThreadExecutor()))
-        .reporter(reports::add)
-        .build()
-        .install();
-// ...
-runtime.close();
+try (var test = new TestRuntime()) {
+    var handle = job.retry(Schedule.spaced(Duration.ofHours(1)).times(1)).runAsync(test.runtime());
+    test.clock().awaitScheduled(1, Duration.ofSeconds(5));
+    test.clock().advance(Duration.ofHours(1));
+    assertEquals("done", handle.await(Duration.ofSeconds(5)));
+}
 ```
+
+## Developing
+
+```sh
+jpm check                            # format, lint and tests
+jpm run stress:stress                # jcstress, about a minute
+jpm run benchmarks:benchmark         # JMH against CompletableFuture
+jpm run benchmarks:memory            # bytes per effect
+```
+
+What the benchmarks showed is in [ADR 2](docs/adr/0002-cost-of-effects.md).
 
 ## License
 

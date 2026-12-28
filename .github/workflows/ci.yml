@@ -17,3 +17,25 @@ jobs:
         run: jpm check --frozen
       - name: Build
         run: jpm build
+  oldest-java:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+      - name: Setup JPM
+        uses: java-package-manager/setup-jpm@v1
+      - name: Use Java 21
+        run: jpm jvm use 21 --project
+      - name: Test
+        run: jpm test
+  stress:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+      - name: Setup JPM
+        uses: java-package-manager/setup-jpm@v1
+      - name: Build
+        run: jpm build
+      - name: Stress
+        run: jpm run stress:stress

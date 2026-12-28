@@ -1,0 +1,14 @@
+{
+  "$schema": "https://github.com/java-package-manager/jpm/releases/latest/download/project.schema.json",
+  "name": "effect4j-test",
+  "description": "A runtime with a clock that tests move ahead, for code that uses effect4j",
+  "runtime": {
+    "workspace:effect4j": "*"
+  },
+  "dev": {
+    "org.jspecify:jspecify": "^1.0.0"
+  },
+  "test": {
+    "org.junit.jupiter:junit-jupiter": "^6.0.0"
+  }
+}
