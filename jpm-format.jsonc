@@ -1,0 +1,24 @@
+{
+  "ignore": ["**/CHANGELOG.md"],
+  "linter": {
+    "quickFix": {
+      "style": [
+        "LocalCanBeFinal",
+        "MissingOverrideAnnotation",
+        "OnDemandImport",
+        "SequencedCollectionMethodCanBeUsed"
+      ],
+      "suspicious": [
+        "UnaryPlus"
+      ]
+    },
+    "rules": {
+      "style": {
+        "CodeBlock2Expr": "off",
+        "LocalCanBeFinal": "error",
+        "OnDemandImport": "error",
+        "OptionalUsedAsFieldOrParameterType": "off"
+      }
+    }
+  }
+}

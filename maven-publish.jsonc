@@ -1,9 +1,7 @@
 {
-  "name": "effect",
-  "group": "net.thenextlvl.services",
   "sources": true,
   "javadoc": true,
-  "scm": "https://github.com/TheNextLvl-net/service-io",
+  "scm": "https://github.com/NonSwag/effect4j",
   "repositories": {
     "thenextlvl": {
       "url": "https://repo.thenextlvl.net/releases",

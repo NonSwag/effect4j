@@ -1,6 +1,8 @@
-# Effects
+# effect4j
 
-`Effect<T>` describes work that produces a `T` or fails. It replaces `CompletableFuture` in ServiceIO: it handles errors in one place, says on which thread each step runs, and never loses a failure silently. The design and its trade-offs are in [ADR 11](../docs/adr/0011-effects.md).
+`Effect<T>` describes work that produces a `T` or fails. It replaces `CompletableFuture`: it handles errors in one place, says on which thread each step runs, and reports failures nobody looks at. It needs Java 21 and has no runtime dependencies. The design and its trade-offs are in [ADR 1](docs/adr/0001-effects.md), what is missing in the [roadmap](ROADMAP.md).
+
+It is not published yet. The coordinates will be `dev.nonswag:effect4j`, the package and module are `dev.nonswag.effect`. The contexts for Paper and Folia (`PaperEffects`) are the `effect-paper` module of [ServiceIO](https://github.com/TheNextLvl-net/service-io).
 
 ## Three things to know
 
@@ -76,6 +78,8 @@ Effect.async(() -> openConnection())
                 .ensuring(connection::close))
 ```
 
+If the effect is interrupted while `openConnection` runs, the connection is not closed yet, see the [roadmap](ROADMAP.md).
+
 **Block at a legacy boundary.** Synchronous APIs such as Vault cannot return an effect:
 
 ```java
@@ -141,7 +145,18 @@ Effect.all(Effect.async(() -> loadA()), Effect.async(() -> loadB()))
 
 ## Setup
 
-Install the Paper runtime when the plugin is enabled and uninstall it when it is disabled, as `ServicePlugin` does:
+Without a runtime of your own, `Effect.async` uses virtual threads and `Effect.sync` fails. Install one to choose the contexts and the reporter:
+
+```java
+var runtime = EffectRuntime.builder()
+        .sync(Context.of("main", mainThreadExecutor, () -> Thread.currentThread() == mainThread))
+        .build()
+        .install();
+// ...
+runtime.close(); // pending effects fail with an interruption
+```
+
+On Paper and Folia, install the runtime when the plugin is enabled and uninstall it when it is disabled:
 
 ```java
 PaperEffects.install(this);   // onEnable
@@ -159,3 +174,7 @@ var runtime = EffectRuntime.builder()
 // ...
 runtime.close();
 ```
+
+## License
+
+GPL-3.0-or-later, see [LICENSE](LICENSE).
