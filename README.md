@@ -2,7 +2,30 @@
 
 `Effect<T>` describes work that produces a `T` or fails. It replaces `CompletableFuture`: it handles errors in one place, says on which thread each step runs, and reports failures nobody looks at. It needs Java 21 and has no runtime dependencies. The design and its trade-offs are in [ADR 1](docs/adr/0001-effects.md), what is missing in the [roadmap](ROADMAP.md).
 
-It is not published yet. The coordinates will be `dev.nonswag:effect4j`, the package and module are `dev.nonswag.effect`; `dev.nonswag:effect4j-test` helps to test code that uses it. For Minecraft servers there is [`effect-paper`](https://github.com/TheNextLvl-net/service-io), a separate module.
+The package and module are `dev.nonswag.effect`. For Minecraft servers there is [`effect-paper`](https://github.com/TheNextLvl-net/service-io), a separate module.
+
+## Install
+
+With [jpm](https://github.com/java-package-manager/jpm):
+
+```jsonc
+"repositories": ["https://repo.thenextlvl.net/releases"],
+"runtime": { "dev.nonswag:effect4j": "^0.1.0" },
+"test": { "dev.nonswag:effect4j-test": "^0.1.0" }
+```
+
+With Gradle:
+
+```kotlin
+repositories {
+    maven("https://repo.thenextlvl.net/releases")
+}
+
+dependencies {
+    implementation("dev.nonswag:effect4j:0.1.0")
+    testImplementation("dev.nonswag:effect4j-test:0.1.0")
+}
+```
 
 ## Three things to know
 
